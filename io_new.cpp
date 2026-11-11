@@ -6,6 +6,7 @@
 #include "ram.h"
 #include "dsp/dsp.h"
 #include "mem.h"
+#include "dsp061_bridge.h"
 #include "io.h"
 #include <cassert>
 #include "CC800IOName.h"
@@ -343,16 +344,41 @@ int io_v2_read(int address) {
             return read_nand();
         }
         if(address==0x1c){
-            int battery_detect_level= ram_io[0x1c]&0x1f;
-            ram_io[0x1c]&=~0x20;
-            if(battery_detect_level>=battery_level_nc3000){
-                ram_io[0x1c]|=0x20;
+            /*
+             * SPDC1064 $1C: b7 BATAB, b6 SHDNMIZ, b5 BCP (battery detect IN).
+             * The NC3000 BIOS *reuses* that pin for the keyboard scan: bank 0
+             * $EC45-$EC53 writes one of six group codes ($EAB2 = 01 07 0D 13
+             * 19 1F with bit6 set -> 41 47 4D 53 59 5F) and then tests bit5 to
+             * learn whether a key of that group is down.  Every other value is
+             * the ordinary battery check (bit5 = 1 means "battery ok").
+             *
+             * Only the two keys that no other scan path can see are reported
+             * here (joystick 复读 = 0x25 and 发音暂停 = 0x0F); ->/<-/录音 are
+             * recognised by the main scan and the port-6 slot, and reporting
+             * them twice makes one press move the cursor two steps.
+             */
+            uint8_t v = (uint8_t)ioReg[address];
+            uint8_t code = v & 0x7F;
+            uint8_t out = v & (uint8_t)~0x20;
+            bool rep  = keypadmatrix[1][3] != 0;
+            bool play = keypadmatrix[2][3] != 0;
+            switch (code) {
+                case 0x41: if (!(rep || play)) out |= 0x20; break;  /* no special key */
+                case 0x53: if (rep)            out |= 0x20; break;  /* 复读 0x25 */
+                case 0x5F: if (play)           out |= 0x20; break;  /* 发音暂停 0x0F */
+                default: break;
             }
-            //if without the 0x80 lava4grey has graphic glitch
-            return ram_io[0x1c]|0x80;
+            return out;
         }
         if(address==0x1e){
             return Read1EPort6(address);
+        }
+        if(address==0x0e && nc3000mode){
+            /* port 3 bit4 = SPCE061A ready/busy (1 = busy):
+             * the firmware does `LDA $0e / AND #$10 / BNE cannot_send` */
+            uint8_t v = ioReg[address];
+            if(!nc3_dsp_ready()) v |= 0x10; else v &= ~0x10;
+            return v;
         }
     } 
     if(nc2000mode){
@@ -476,6 +502,17 @@ void io_v2_write(int address, int value) {
         if(address==0x1e){
             /* port 6 drives the NC3000's other four keyboard column lines */
             return Write1EPort6(address, value);
+        }
+        if(address==0x0e){
+            /* port 3: bit4 = SPCE061A busy (input, not stored),
+             *         bit3 = SPCE061A /RESET (output, active low).
+             * The BIOS pulses it before talking to the DSP; on the rising edge
+             * the real chip re-runs its reset path, so the emulated one must
+             * restart too (self-test item 9 depends on it). */
+            uint8_t old = (uint8_t)ioReg[address];
+            ioReg[address] = (uint8_t)(value & ~0x10);
+            if(!(old & 0x08) && (value & 0x08)) nc3_dsp_boot();
+            return;
         }
     }
 

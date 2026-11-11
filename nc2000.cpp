@@ -20,6 +20,7 @@
 #include "iv_uart.h"
 #include "cmd.h"
 #include "key_new.h"
+#include "dsp061_bridge.h"
 extern WqxRom nc2k_rom;
 
 nc2k_states_t nc2k_states;
@@ -105,6 +106,12 @@ void LoadNC2k(){
 		//ram_io[0x18]=0x20;
 	}
 
+	if(nc3000mode){
+		/* start the SPCE061A speech coprocessor before the main firmware runs:
+		 * the NC3000 BIOS talks to it during boot (0xBB handshake etc.) */
+		nc3_dsp_boot();
+	}
+
 	if(enable_load_state){
 		load_state();
 		if(nc2000mode||nc3000mode){
@@ -152,6 +159,20 @@ bool CopyLcdBuffer(uint8_t* buffer){
     unsigned short lcd_addr = lcdbuffaddr&lcdbuffaddrmask;
 	if (lcd_addr == 0) return false;
 
+	if (getenv("NC3_DBG") && (nc2000mode||nc3000mode) && !is_grey_mode()) {
+		static uint64_t last = 0;
+		uint64_t s = nc2k_states.cycles / (uint64_t)CYCLES_SECOND;
+		if (s != last) {
+			last = s;
+			int nz = 0; for (int i = 0; i < 1600; i++) if (ram_buff[0x19c0 + i]) nz++;
+			int nz2 = 0; for (int i = 0; i < 1600; i++) if (ram_buff[lcd_addr + i]) nz2++;
+			printf("[lcd] t=%llus addr=%04X nz@19c0=%d nz@addr=%d lcden=%d lcdon=%d\n",
+			       (unsigned long long)s, (unsigned)lcd_addr, nz, nz2,
+			       (int)nc2k_states.lcden, (int)nc2k_states.lcdon);
+			fflush(stdout);
+		}
+	}
+
 	if(nc1020mode){
 		if(!is_grey_mode()){
 			memcpy(buffer, ram_buff + lcd_addr, 1600 );
@@ -189,6 +210,7 @@ void RunTimeSlice(uint32_t time_slice) {
 
 	nc2k_states.target_cycles += new_cycles;
 
+	u64_t cycles_at_entry = nc2k_states.cycles;
 	while (nc2k_states.cycles < nc2k_states.target_cycles && !reload_pending) {
 		if(cpu_loop_version == CPU_RUN1){
 			cpu_run();
@@ -200,6 +222,11 @@ void RunTimeSlice(uint32_t time_slice) {
 			assert(false);
 		}
 		post_cpu_run_sound_handling();
+	}
+
+	if(nc3000mode){
+		/* the NC3000's SPCE061A gets 49.152/9.65 instructions per main cycle */
+		nc3_dsp_run(nc3_dsp_insns_for(nc2k_states.cycles - cycles_at_entry));
 	}
 }
 

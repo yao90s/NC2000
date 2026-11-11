@@ -185,7 +185,11 @@ void init_parameters(){
     //static_multipler=1; //tmp fix for speed and crash
 
     // cpu cycles per second (cpu freq).
-    CYCLES_SECOND = 3686400*(pc1000mode) + 5120*1000*(nc1020mode||nc2000mode)+10240*1000*nc3000mode;
+    /* NC3000: the real SPDC1064 runs at 9.65 MHz, measured from the device's
+     * own prompt-tone recording (two tones at 4223/6509 Hz and a 114.7-119.7 ms
+     * low note reproduce within 0.1% at 9.65 MHz, and are 6% high at 10.24 MHz
+     * and 1.53x high at 14.7456 MHz).  Override with --mclk. */
+    CYCLES_SECOND = 3686400*(pc1000mode) + 5120*1000*(nc1020mode||nc2000mode)+9650*1000*nc3000mode;
     CYCLES_SECOND *= oc_factor;
     CYCLES_MS = CYCLES_SECOND / 1000;
     printf("cycles per second is %d\n",CYCLES_SECOND);

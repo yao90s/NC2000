@@ -1,6 +1,7 @@
 #include "comm.h"
 #include "dsp/dsp.h"
 #include "state.h"
+#include "dsp061_bridge.h"
 #include <SDL2/SDL.h>
 
 extern nc2k_states_t nc2k_states;
@@ -100,8 +101,52 @@ void write_data_to_dsp(uint8_t high,uint8_t low){
     dsp.write(high,low);
 }
 
+/*
+ * NC3000: the SPCE061A produces signed 16 bit samples at whatever rate its
+ * firmware programmed into TimerA (~32 kHz for S200, ~36.8 kHz for the S600
+ * word decoder, ~63.8 kHz for A1600/MS01 music).  They land here and are
+ * resampled to the 44.1 kHz output device by audio_mix_cb.
+ *
+ * The queue is deliberately short (a few tens of ms): the firmware polls the
+ * DSP's busy line, so the decoder never gets far ahead of the DAC.
+ */
+static deque<signed short> sound_stream_dsp061;
+/* 64000 samples = 1.0 s @64 kHz; last-resort guard only (the backpressure in
+ * dsp061_bridge keeps it near 3000). */
+static const size_t dsp061_max_queue = 64000;
+
+extern "C" int dsp061_queue_len(void) { return (int)sound_stream_dsp061.size(); }
+
+/* Playback stopped: fade the not-yet-played tail out instead of letting the
+ * resampler replay it at the 8 kHz idle rate (that is the "noise after
+ * quitting a game" artifact). */
+extern "C" void dsp061_flush_queue(void) {
+    if (sound_stream_dsp061.empty()) return;
+    int16_t last = sound_stream_dsp061.back();
+    sound_stream_dsp061.clear();
+    const int n = 96;
+    for (int i = 0; i < n; i++)
+        sound_stream_dsp061.push_back((int16_t)((int32_t)last * (n - i) / n));
+}
+
+static void drain_dsp061_audio(void) {
+    signed short tmp[128];
+    for (int guard = 0; guard < 8; guard++) {
+        int got = nc3_dsp_audio(tmp, 128);
+        if (got <= 0) break;
+        if (g_audio_device) SDL_LockAudioDevice(g_audio_device);
+        for (int i = 0; i < got; i++) {
+            if (sound_stream_dsp061.size() >= dsp061_max_queue) continue;
+            sound_stream_dsp061.push_back(tmp[i]);
+        }
+        if (g_audio_device) SDL_UnlockAudioDevice(g_audio_device);
+        if (got < 128) break;
+    }
+}
+
 void post_cpu_run_sound_handling(){
     manipulate_beeper(last_beeper.value);
+    if (nc3000mode) drain_dsp061_audio();
 }
 
 /*
@@ -197,6 +242,16 @@ static void audio_mix_cb(void* userdata, Uint8* stream, int len_bytes) {
     // Clear output
     SDL_memset(stream, 0, len_bytes);
     static int last_beeper_sample=0;
+    /* NC3000's SPCE061A stream: linear resampler, ratio follows the rate the
+     * 061 firmware programmed (8 kHz idle .. 63.8 kHz music). */
+    static double g_061_phase = 0.0;
+    static float  g_061_s0 = 0.0f, g_061_s1 = 0.0f;
+    double g_061_ratio = 0.0;
+    if (nc3000mode) {
+        uint32_t r061 = nc3_dsp_sample_rate();
+        if (r061 >= 4000 && r061 <= 96000)
+            g_061_ratio = (double)r061 / (double)BEEPER_AUDIO_HZ;
+    }
 
     for (int i = 0; i < frames; ++i) {
         // 1) Beeper @ output rate (44100 Hz)
@@ -239,8 +294,25 @@ static void audio_mix_cb(void* userdata, Uint8* stream, int len_bytes) {
 
         //dsp_f=filter2(dsp_f);
 
-        // 3) Mix and clamp (you can add per-stream gains here if needed)
-        int mixed = (int)(beeper_sample * beeper_volume + dsp_f * speaker_volume);
+        // 3) SPCE061A stream (NC3000), same linear interpolation
+        int d061_sample = 0;
+        if (g_061_ratio > 0.0) {
+            g_061_phase += g_061_ratio;
+            while (g_061_phase >= 1.0) {
+                g_061_phase -= 1.0;
+                g_061_s0 = g_061_s1;
+                if (!sound_stream_dsp061.empty()) {
+                    g_061_s1 = (float)sound_stream_dsp061.front();
+                    sound_stream_dsp061.pop_front();
+                } else {
+                    g_061_s1 = 0.0f;
+                }
+            }
+            d061_sample = (int)(g_061_s0 + (g_061_s1 - g_061_s0) * (float)g_061_phase);
+        }
+
+        // 4) Mix and clamp (you can add per-stream gains here if needed)
+        int mixed = (int)(beeper_sample * beeper_volume + dsp_f * speaker_volume) + d061_sample;
         out[i] = clamp_s16(mixed);
     }
 }

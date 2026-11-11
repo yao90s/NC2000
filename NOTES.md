@@ -1,0 +1,67 @@
+# NC2000 + NC3000 (branch `nc3000`)
+
+Fork of [wangyu-/NC2000](https://github.com/wangyu-/NC2000) that adds the
+NC3000's SPCE061A voice coprocessor.  Everything the parent project supports
+(NC2000 / NC2600 / NC1020 / NC1020TW / PC1000 / CC800 / NC3000 shell) is left
+untouched; the 061 lives in `dsp061/` and is wired in through five small hooks.
+
+## Why this branch exists
+
+Upstream already emulates the NC3000's 6502 SoC, memory map, NAND, keyboard
+and LCD.  What it does not have is the SPCE061A: on the real device that chip
+decodes speech (S600/S200) and music (MS01/A1600) and drives the speaker, so
+upstream's NC3000 is silent and self-test item 9 (`SPCE061检测`) fails.
+
+`dsp061/` is a plain-C99 SPCE061A core (unSP interpreter + peripherals +
+optional x86-64 dynarec), vendored from the author's standalone project.  No
+submodule, no generated firmware blob: the image is loaded at run time.
+
+## Layout
+
+| path | what |
+|---|---|
+| `dsp061/` | unSP CPU, SPCE061A peripherals, NC3000 link protocol, dynarec |
+| `dsp061_bridge.cpp/.h` | 061 <-> main-CPU glue (time base, UART, reset line, DAC) |
+| `sound.cpp` | 061 DAC stream + resampler mixed into the existing audio callback |
+| `io_new.cpp` | `$0E` bit4 = DSP busy / bit3 = DSP /RESET, `$1C` key groups |
+| `iv_uart.cpp` | `$3A` bytes go to the 061 in NC3000 mode |
+| `nc2000.cpp` | `RunTimeSlice()` gives the 061 `49152000/CYCLES_SECOND` insns/cycle |
+| `dsp/` | stub for Lee's unpublished SPDS104A core (NC2000/NC1020 audio) |
+
+## Build
+
+The toolchain (mingw-w64 + SDL2) is not in this repo.  Resolution order:
+`-Toolchain <dir>`, `$env:NC2K_TOOLCHAIN`, `./toolchain`, `../WQX_NC3K_SYS/toolchain`.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1          # nc2000.exe   (x64)
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -XP      # nc2000_xp.exe (32-bit/WinXP)
+```
+
+## Run
+
+```powershell
+# NC3000 (needs the FULL 69,172,224-byte nand dump, not a truncated one)
+.\nc2000.exe --nc3000 --rom D:\roms\nc3000
+
+# the 061 firmware: 64 KB factory dump
+set NC3_DSP_FW=C:\path\to\061.dat
+```
+
+Without `NC3_DSP_FW` the bridge looks for `roms/dsp/061.dat` and then
+`<rom>.061`; if none is found the NC3000 still boots, just silent.
+
+## Status / known issues
+
+* NC3000 boots to the "闪存中有数据 清除吗" prompt with a full-size NAND dump.
+  A **truncated** `.nand` (e.g. 53.7 MB from a 64 MB device) makes upstream pad
+  to 69 MB with 0xFF; the firmware then believes the filesystem is damaged and
+  powers off before drawing anything.  Use a complete dump.
+* 061 firmware loading from the NAND (`/sysdir/升级061.bin`) is not implemented
+  yet - for now the 64 KB dump must be supplied.
+* NC2000/NC1020/PC1000 audio needs Lee's SPDS104A core, which upstream does not
+  publish; `dsp/dsp.cpp` here is a stub (beeper only).
+* NC3000 clock: 9.65 MHz (real device, measured from its own prompt tones).
+  Upstream uses 10.24 MHz.
+* Headless harness / perf counters / IrDA host bridge / XP build are not ported
+  into this tree yet.

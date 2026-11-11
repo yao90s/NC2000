@@ -5,6 +5,7 @@
 #include <set>
 #include "iv_uart.h"
 #include "state.h"
+#include "dsp061_bridge.h"
 #include <sys/types.h>
 using namespace std;
 
@@ -283,10 +284,10 @@ uint8_t read_3a_inner(){
             printf("uart read but clock not enabled\n");
             return 0xff;
         }*/
+        if(nc3000mode) return nc3_dsp_read();   /* NC3000: this UART is wired to the SPCE061A */
         return read_one_byte();
     } else if(bk==1){
-        return BSR;
-    } else if(bk==2){
+        return BSR;    } else if(bk==2){
         return CSTOP;
     } else if(bk==3){
         return GPC;
@@ -317,9 +318,9 @@ void write_3a(uint8_t value){
             printf("uart write but clock not enabled\n");
             return ;
         }*/
+        if(nc3000mode){ nc3_dsp_write(value); return; }
         write_one_byte(value);
-    }else if(bk==1){
-        BSR=value;
+    }else if(bk==1){        BSR=value;
         handle_uart_parameter_change();
         BSR&=0xcf;// 4 5 are zero when read back
         if(uart_log_level>=1){

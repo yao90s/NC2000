@@ -1,0 +1,11 @@
+# build artifacts / local scratch
+obj/
+obj_xp32/
+*.o
+*.exe
+*.dll
+out*.txt
+err*.txt
+shot*.png
+perf.log
+roms/
