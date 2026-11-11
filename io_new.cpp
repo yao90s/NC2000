@@ -43,7 +43,7 @@ uint8_t &lcdon=nc2k_states.lcdon;
 static int &patch_idx=nc2k_states.patch_idx;
 static unsigned char *patch_table=nc2k_states.patch_table;
 
-/////d0应该是未定指�?
+/////d0应该是未定指�?
 ////不处理这个有声读物会死机
 bool &dsp_0xd0=nc2k_states.dsp_0xd0;
 
@@ -309,7 +309,7 @@ int io_v2_read(int address) {
     if(nc1020mode||nc2000mode){
         if(address== 0x1c){
             int battery_detect_level= ram_io[0x1c]&0x1f;
-            //basic电源管理认为12是满电，lav电源检测认�?1是满�?
+            //basic电源管理认为12是满电，lav电源检测认�?1是满�?
             if(battery_detect_level>=battery_level){
                 return ram_io[0x1c]|0x20;
             }
@@ -378,6 +378,7 @@ int io_v2_read(int address) {
              * the firmware does `LDA $0e / AND #$10 / BNE cannot_send` */
             uint8_t v = ioReg[address];
             if(!nc3_dsp_ready()) v |= 0x10; else v &= ~0x10;
+            if(getenv("NC3_DBG_IO")) { static int n=0; if(n++<40){ printf("[0e] rd %02X\n", v); fflush(stdout);} }
             return v;
         }
     } 
