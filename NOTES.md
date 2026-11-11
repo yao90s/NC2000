@@ -57,8 +57,18 @@ Without `NC3_DSP_FW` the bridge looks for `roms/dsp/061.dat` and then
   A **truncated** `.nand` (e.g. 53.7 MB from a 64 MB device) makes upstream pad
   to 69 MB with 0xFF; the firmware then believes the filesystem is damaged and
   powers off before drawing anything.  Use a complete dump.
+* Boot → 2×6 main menu → 游戏 → 华容道 (level select and the board) all work
+  with `NC3_AUTOKEYS`; the 061 is loaded and running (`reset entry $8243`).
+* **Open: the 6502 never starts the DSP protocol.**  In a 30 s session the
+  firmware issues ~2000 `$3A` accesses but *none* with the register bank
+  (bk = `$3D & 3`) set to 0, so no data byte ever reaches the 061 (`tx=0`),
+  the DAC stays at its 8 kHz idle rate and no samples are produced.
+  The old standalone tree sends 702 bytes in the same dictionary scenario
+  (`[061] sent=702 recvd=12`, 39997 samples @36790 Hz), so this is a wiring
+  difference, not the 061 core.  Next step: instrument a copy of the old tree
+  and compare the `$3A`/`$3D` access sequence byte for byte.
 * 061 firmware loading from the NAND (`/sysdir/升级061.bin`) is not implemented
-  yet - for now the 64 KB dump must be supplied.
+  yet - for now the 64 KB dump must be supplied via `NC3_DSP_FW`.
 * NC2000/NC1020/PC1000 audio needs Lee's SPDS104A core, which upstream does not
   publish; `dsp/dsp.cpp` here is a stub (beeper only).
 * NC3000 clock: 9.65 MHz (real device, measured from its own prompt tones).
