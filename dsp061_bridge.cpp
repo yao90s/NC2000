@@ -48,6 +48,7 @@ static int           g_last_gate = 0;
 static int           g_slice_charged = 0;
 static double        g_sample_acc = 0.0;
 static uint64_t      g_link_active_until = 0;
+static uint64_t      g_busy_until = 0;      /* the chip is busy while it re-inits */
 static uint32_t      g_tx_bytes = 0, g_rx_bytes = 0;
 extern uint32_t g_3a_writes, g_3a_enabled, g_3a_reads, g_3a_bk0, g_3a_bk0rd, g_3a_bk0, g_3a_bk0rd;
 
@@ -159,6 +160,10 @@ int nc3_dsp_boot(void)
     g_up = 1;
 
     n3_run_steps(&g_link, 400000);    /* run the 061 through its own start-up */
+    /* Hold the "busy" line for one emulated millisecond after a reset: the real
+     * chip takes a while to re-arm its DAC ring and the BIOS waits for the
+     * busy -> ready transition when it probes the coprocessor. */
+    g_busy_until = nc2k_states.cycles + (uint64_t)CYCLES_MS;
     printf("[061] firmware loaded, reset entry $%04X\n", g_dsp.cpu.r[7]);
     fflush(stdout);
     return 1;
@@ -167,6 +172,7 @@ int nc3_dsp_boot(void)
 int nc3_dsp_ready(void)
 {
     if (!g_up) return 1;
+    if (nc2k_states.cycles < g_busy_until) return 0;
     /* The firmware waits on this line with no timeout, so let the 061 move a
      * little on every poll - otherwise the whole packet is pushed in one
      * millisecond and the chip's receive ring overruns. */
