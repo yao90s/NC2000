@@ -9,3 +9,5 @@ err*.txt
 shot*.png
 perf.log
 roms/
+
+.git-msg.txt

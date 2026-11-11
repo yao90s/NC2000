@@ -1,8 +1,0 @@
-﻿headless: minimal regression harness (--ms/--press/--dump-061/--dump-lcd)
-
-Runs 1 ms slices with no window and no audio device, drives the key matrix
-directly and can capture the raw SPCE061A DAC stream, so a scenario can be
-replayed exactly like the old tree's nc3000_headless.
-
-Also adds a [key-probe] line (C7 / 03E3 after each press) and leaves the GUI
-NC3_DBG trace in place.
