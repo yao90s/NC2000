@@ -65,8 +65,23 @@ Without `NC3_DSP_FW` the bridge looks for `roms/dsp/061.dat` and then
   the DAC stays at its 8 kHz idle rate and no samples are produced.
   The old standalone tree sends 702 bytes in the same dictionary scenario
   (`[061] sent=702 recvd=12`, 39997 samples @36790 Hz), so this is a wiring
-  difference, not the 061 core.  Next step: instrument a copy of the old tree
+  difference, not the 061 core.
+  Next step: instrument a copy of the old tree
   and compare the `$3A`/`$3D` access sequence byte for byte.
+
+  A/B done so far (old tree rebuilt in `%TEMP%\old3k` with the same trace):
+  * dictionary lookup itself works on the new tree - the LCD shows
+    "A [ei] 英文字母之第一个字母", and `$C7` decodes 0D / 0x61 / 0F;
+  * both trees read the DSP ready line `$0E` as `08` (bit4 = not busy);
+  * the old tree polls `$0E` **40+ times** before the handshake, the new one
+    only **14** and then gives up, never writing `$3A = 0xBB`;
+  * swapping in the old tree's ROM set changes nothing, so it is not the ROM.
+  => the firmware gives up on the coprocessor after ~12 polls.  Next: find
+  what it is waiting for in that loop (watch the firmware PCs between the
+  `$0E` reads, or diff the two bridges' `nc3_dsp_ready()` side effects - the
+  old one advances the chip by 24 instructions per poll, ours does too, but
+  the old bridge also keeps a `link_active` window and a `g_slice_charged`
+  budget that our trimmed version may have dropped).
 * 061 firmware loading from the NAND (`/sysdir/升级061.bin`) is not implemented
   yet - for now the 64 KB dump must be supplied via `NC3_DSP_FW`.
 * NC2000/NC1020/PC1000 audio needs Lee's SPDS104A core, which upstream does not
