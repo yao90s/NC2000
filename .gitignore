@@ -11,3 +11,4 @@ perf.log
 roms/
 
 .git-msg.txt
+.gitmsg
