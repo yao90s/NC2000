@@ -51,6 +51,11 @@ void init_resource() {
     std::cout << "Failed to create window : " << SDL_GetError() << std::endl;
     exit(-1);
   }
+  /* Bring the window to the front and give it the keyboard focus: launched by
+   * double click it can end up behind other windows, and then every key press
+   * goes to whatever has the focus (looking like "the emulator ignores keys"). */
+  SDL_RaiseWindow(window);
+  SDL_SetWindowInputFocus(window);
   renderer = SDL_CreateRenderer(window, -1, 0);
   if (!renderer) {
     std::cout << "Failed to create renderer : " << SDL_GetError() << std::endl;
@@ -84,6 +89,79 @@ void delay_milliseconds(int ms){
     SDL_Delay(ms);
   }
 }
+/*
+ * NC3_AUTOKEYS="6000:N,8000:ENTER" - deterministic key presses for automated
+ * tests.  The window cannot always be given the keyboard focus (a foreground
+ * lock keeps it on whatever launched the emulator), so tests drive the same
+ * handler an SDL key event would, at exact emulated/wall times.
+ * Each entry is pressed for 80 ms; the list is parsed once.
+ */
+struct AutoKey { uint64_t at; int sym; int state; int my, mx; };
+void SetKeyWayback(int code_y,int code_x, bool down_or_up);
+static AutoKey g_autokeys[32];
+static int     g_autokey_n = -1;
+
+static int autokey_parse_sym(const char *s)
+{
+    if (!strcmp(s, "ENTER")) return SDLK_RETURN;
+    if (!strcmp(s, "ESC"))   return SDLK_ESCAPE;
+    if (!strcmp(s, "SPACE")) return SDLK_SPACE;
+    if (!strcmp(s, "UP"))    return SDLK_UP;
+    if (!strcmp(s, "DOWN"))  return SDLK_DOWN;
+    if (!strcmp(s, "LEFT"))  return SDLK_LEFT;
+    if (!strcmp(s, "RIGHT")) return SDLK_RIGHT;
+    if (!strcmp(s, "TAB"))   return SDLK_TAB;
+    if (!strcmp(s, "PAGEUP"))   return SDLK_PAGEUP;
+    if (!strcmp(s, "PAGEDOWN")) return SDLK_PAGEDOWN;
+    if (!strcmp(s, "HOME"))     return SDLK_HOME;
+    if (!strcmp(s, "END"))      return SDLK_END;
+    if (s[0] && !s[1])       return (int)(unsigned char)tolower((unsigned char)s[0]);
+    return -1;
+}
+
+static void autokey_init(void)
+{
+    const char *env = getenv("NC3_AUTOKEYS");
+    g_autokey_n = 0;
+    if (!env || !*env) return;
+    char buf[512];
+    snprintf(buf, sizeof buf, "%s", env);
+    for (char *p = strtok(buf, ","); p && g_autokey_n < 32; p = strtok(NULL, ",")) {
+        char *colon = strchr(p, ':');
+        if (!colon) continue;
+        *colon = 0;
+        int sym = -1, my = -1, mx = -1;
+        if (colon[1] == 'M' && colon[2] == ':') {
+            if (sscanf(colon + 3, "%d:%d", &my, &mx) != 2) continue;
+        } else {
+            sym = autokey_parse_sym(colon + 1);
+            if (sym < 0) continue;
+        }
+        g_autokeys[g_autokey_n].at = (uint64_t)strtoull(p, NULL, 10);
+        g_autokeys[g_autokey_n].sym = sym;
+        g_autokeys[g_autokey_n].my = my;
+        g_autokeys[g_autokey_n].mx = mx;
+        g_autokeys[g_autokey_n].state = 0;
+        g_autokey_n++;
+    }
+    printf("[autokey] %d key(s) scheduled\n", g_autokey_n);
+    fflush(stdout);
+}
+
+static void autokey_tick(uint64_t now_ms)
+{
+    for (int i = 0; i < g_autokey_n; i++) {
+        AutoKey &k = g_autokeys[i];
+        if (k.state == 0 && now_ms >= k.at) {
+            handle_key_wayback(k.sym, true);
+            k.state = 1;
+        } else if (k.state == 1 && now_ms >= k.at + 80) {
+            handle_key_wayback(k.sym, false);
+            k.state = 2;
+        }
+    }
+}
+
 void main_loop() {
   bool loop = true;
   bool power_save= false;
@@ -96,6 +174,8 @@ void main_loop() {
 
   u64_t last_time_rtc=0;
   u64_t current_time_rtc=0;
+
+  autokey_init();
 
 
   while (loop) {
@@ -130,6 +210,8 @@ void main_loop() {
       if(debug_level>=1) printf("reload pending, exit main loop\n");
       break;
     }
+
+    if(nc3000mode) autokey_tick(SDL_GetTicks64() - start_tick);
 
     SDL_Event event;
     map<signed int, bool> mp;

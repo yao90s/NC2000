@@ -270,7 +270,12 @@ uint8_t &BSR=nc2k_states.BSR;
 uint8_t &CSTOP=nc2k_states.CSTOP;
 uint8_t &GPC=nc2k_states.GPC;
 
+uint32_t g_3a_writes=0, g_3a_enabled=0, g_3a_reads=0, g_3a_bk0=0, g_3a_bk0rd=0;
+
 uint8_t read_3a_inner(){
+    g_3a_reads++;
+    if(bk==0) g_3a_bk0rd++;
+    if(nc3000mode && bk==0 && nc3_dsp_up()) return nc3_dsp_read();   /* NC3000: \ is the DSP link */
     if(bk==0){
         /*if( (TMR&0x20) == 0 and (IVR&0x04) ==0){
             printf("uart read but both not enabled\n");
@@ -302,6 +307,14 @@ uint8_t read_3a(){
     return ret;
 }
 void write_3a(uint8_t value){
+    g_3a_writes++;
+    if(bk==0) g_3a_bk0++;
+    if(nc3000mode && bk==0 && nc3_dsp_up()){ nc3_dsp_write(value); return; }
+    if(0) {
+        printf("[3a] #%u bk=%d TMR=%02X val=%02X\n", g_3a_writes, (int)bk,
+               (unsigned)nc2k_states.TMR, (unsigned)value);
+        fflush(stdout);
+    }
     if(uart_log_level>=2){
         printf("write_3a(), value %02x\n",value);
     }
@@ -318,7 +331,7 @@ void write_3a(uint8_t value){
             printf("uart write but clock not enabled\n");
             return ;
         }*/
-        if(nc3000mode){ nc3_dsp_write(value); return; }
+        g_3a_enabled++;
         write_one_byte(value);
     }else if(bk==1){        BSR=value;
         handle_uart_parameter_change();

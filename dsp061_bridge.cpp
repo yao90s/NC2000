@@ -48,6 +48,8 @@ static int           g_last_gate = 0;
 static int           g_slice_charged = 0;
 static double        g_sample_acc = 0.0;
 static uint64_t      g_link_active_until = 0;
+static uint32_t      g_tx_bytes = 0, g_rx_bytes = 0;
+extern uint32_t g_3a_writes, g_3a_enabled, g_3a_reads, g_3a_bk0, g_3a_bk0rd, g_3a_bk0, g_3a_bk0rd;
 
 const char *nc3_dsp_fw_path = NULL;
 
@@ -177,6 +179,7 @@ uint8_t nc3_dsp_read(void)
     uint8_t b = 0xFF;
     if (!g_up) return 0xFF;
     if (n3_recv(&g_link, &b)) {
+        g_rx_bytes++;
         link_mark_active();
         return b;
     }
@@ -191,6 +194,7 @@ int nc3_dsp_write(uint8_t byte)
     {
         uint64_t before = g_link.steps;
         ok = n3_send(&g_link, byte);
+    g_tx_bytes++;
         g_slice_charged += (int)(g_link.steps - before);
     }
     run_charged(24);              /* digest the byte now: the busy line must be live */
@@ -210,11 +214,12 @@ void nc3_dsp_run(int steps)
         if (s != last_s) {
             last_s = s;
             printf("[dbg] t=%llus 6502_pc=%04X 061_pc=%04X steps=%u busy=%d "
-                   "rate=%u rx_avail=%u lcd_addr=%04X lcden=%d lcdon=%d\n",
+                   "rate=%u rx_avail=%u dac=%u q=%d tx=%u rx=%u w3a=%u en=%u r3a=%u bk0=%u bk0r=%u lcd_addr=%04X lcden=%d lcdon=%d\n",
                    (unsigned long long)s, (unsigned)cpu->PC, g_dsp.cpu.r[7],
                    (unsigned)g_link.steps, n3_busy(&g_link),
                    spce_dac_sample_rate(&g_dsp),
                    (unsigned)(g_link.rx_head - g_link.rx_tail),
+                   (unsigned)g_dsp.audio_head, dsp061_queue_len(), g_tx_bytes, g_rx_bytes, g_3a_writes, g_3a_enabled, g_3a_reads, g_3a_bk0, g_3a_bk0rd,
                    (unsigned)nc2k_states.lcdbuffaddr, (int)nc2k_states.lcden,
                    (int)nc2k_states.lcdon);
             fflush(stdout);

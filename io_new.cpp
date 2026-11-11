@@ -43,7 +43,7 @@ uint8_t &lcdon=nc2k_states.lcdon;
 static int &patch_idx=nc2k_states.patch_idx;
 static unsigned char *patch_table=nc2k_states.patch_table;
 
-/////d0应该是未定指令
+/////d0应该是未定指�?
 ////不处理这个有声读物会死机
 bool &dsp_0xd0=nc2k_states.dsp_0xd0;
 
@@ -309,7 +309,7 @@ int io_v2_read(int address) {
     if(nc1020mode||nc2000mode){
         if(address== 0x1c){
             int battery_detect_level= ram_io[0x1c]&0x1f;
-            //basic电源管理认为12是满电，lav电源检测认为11是满电
+            //basic电源管理认为12是满电，lav电源检测认�?1是满�?
             if(battery_detect_level>=battery_level){
                 return ram_io[0x1c]|0x20;
             }
@@ -479,6 +479,10 @@ void write_0x3e_0x3f_patchtable_helper(int address,int value){
     }
 }
 void io_v2_write(int address, int value) {
+    if(getenv("NC3_DBG_IO") && address>=0x3a && address<=0x3d){
+        static int dbg_n=0;
+        if(dbg_n++ < 150){ printf("[io3] %02x=%02X bk=%d TMR=%02X\n", address, value, (int)nc2k_states.bk, (unsigned)nc2k_states.TMR); fflush(stdout); }
+    }
     if(nc2000mode&&log_all_dsp_io&&address>=0x30 && address<=0x33){
         printf("[io_v2_write] address=%02x value=%02x\n",address,value);
     }
