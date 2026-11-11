@@ -472,6 +472,7 @@ void handle_key_wayback(signed int sym, bool key_down){
           printf("event <%d,%d; %llu>\n", sym,key_down,(u64_t)SDL_GetTicks64()%1000);
         }*/
         auto value=map_key_wayback(sym);
+        if(getenv("NC3_DBG")) { printf("[key] sym=%d -> (%d,%d) %s\n", sym, value.first, value.second, key_down?"down":"up"); fflush(stdout); }
         if(nc1020mode && sym==SDLK_F12 ){
           //nc1020's on/off is not on the 8x8 keyboard scanning matrix, it is an independent pin
           uint8_t* ram_io=nc2k_states.ram_io;

@@ -481,7 +481,7 @@ void write_0x3e_0x3f_patchtable_helper(int address,int value){
 void io_v2_write(int address, int value) {
     if(getenv("NC3_DBG_IO") && address>=0x3a && address<=0x3d){
         static int dbg_n=0;
-        if(dbg_n++ < 150){ printf("[io3] %02x=%02X bk=%d TMR=%02X\n", address, value, (int)nc2k_states.bk, (unsigned)nc2k_states.TMR); fflush(stdout); }
+        if(dbg_n++ < 4000){ printf("[io3] %02x=%02X bk=%d TMR=%02X\n", address, value, (int)nc2k_states.bk, (unsigned)nc2k_states.TMR); fflush(stdout); }
     }
     if(nc2000mode&&log_all_dsp_io&&address>=0x30 && address<=0x33){
         printf("[io_v2_write] address=%02x value=%02x\n",address,value);

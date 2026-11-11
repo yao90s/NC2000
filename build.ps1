@@ -75,7 +75,7 @@ $coreSources = @(
     'misc/udp_server.cpp', 'misc/convert.cpp'
 )
 if ($Headless) {
-    throw "headless main is not ported yet (src/headless/main_headless.cpp)"
+    $coreSources = @('headless/main_headless.cpp') + ($coreSources | Where-Object { $_ -ne 'main.cpp' -and $_ -ne 'display.cpp' })
 }
 
 # ---- C sources: the SPCE061A coprocessor (plain C99) ---------------------

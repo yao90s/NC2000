@@ -129,7 +129,9 @@ extern "C" void dsp061_flush_queue(void) {
         sound_stream_dsp061.push_back((int16_t)((int32_t)last * (n - i) / n));
 }
 
+int dsp061_drain_disabled = 0;   /* headless tool taps the ring itself */
 static void drain_dsp061_audio(void) {
+    if(dsp061_drain_disabled) return;
     signed short tmp[128];
     for (int guard = 0; guard < 8; guard++) {
         int got = nc3_dsp_audio(tmp, 128);

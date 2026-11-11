@@ -155,7 +155,7 @@ static void autokey_tick(uint64_t now_ms)
         if (k.state == 0 && now_ms >= k.at) {
             handle_key_wayback(k.sym, true);
             k.state = 1;
-        } else if (k.state == 1 && now_ms >= k.at + 80) {
+        } else if (k.state == 1 && now_ms >= k.at + 250) {
             handle_key_wayback(k.sym, false);
             k.state = 2;
         }
