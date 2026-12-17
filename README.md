@@ -39,7 +39,7 @@
 
 ### Windows
 
-在 PowerShell 中检出本分支。仓库默认分支是 `new_main`，请明确指定 `nc3000`。
+本仓库默认使用 `nc3000` 分支，`new_main` 用于同步上游。可在 PowerShell 中运行以下命令。
 
 ```powershell
 git clone --branch nc3000 https://github.com/yao90s/NC2000.git
