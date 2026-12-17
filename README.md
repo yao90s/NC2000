@@ -1,10 +1,120 @@
-# NC2000/1020Emu
+# 文曲星 NC3000 模拟器
+
+[**下载 Windows 完整便携包（42.8 MiB）**](https://github.com/yao90s/NC2000/releases/download/nc3000-20261217/NC3000-20261217-Windows.zip) · [发布说明与校验值](https://github.com/yao90s/NC2000/releases/tag/nc3000-20261217) · [从源码编译](#从源码编译) · [上游项目](https://github.com/wangyu-/NC2000)
+
+`nc3000` 分支在 [wangyu-/NC2000](https://github.com/wangyu-/NC2000) 的基础上加入了文曲星 NC3000 的 **SPCE061A 语音协处理器**模拟。现在可以在英汉词典里听单词发音、在「网络」菜单里播放歌曲，也可以听到华容道的背景音乐。
+
+## 快速开始
+
+1. 下载上方的 `NC3000-20261217-Windows.zip`。它包含 32 位和 64 位程序、NC3000 完整镜像、061 固件、显示资源和启动脚本。GitHub 自动生成的 `Source code` 压缩包只含源码。
+2. **完整解压到一个新目录**，保留 `app` 子目录，双击 **`01-Start.cmd`**。脚本会自动选择程序位数。旧系统可尝试 `04-Start-32bit.cmd`。
+3. 如果出现「闪存中有数据，清除吗」的提示，按 **N** 保留数据。等开机画面出现后按 **Enter** 进入主菜单。方向键选择，**Enter** 确认，**Esc** 返回。
+
+### 试试声音
+
+| 想听什么 | 手动操作 | 便携包中的自动演示 |
+| --- | --- | --- |
+| 单词发音 | 按 **F5** 进入英汉词典，输入 `apple`，按 **Enter** 查词，再按 **Page Up** 发音 | `06-Word-Test.cmd` |
+| 歌曲音乐 | 按 **F11** 进入「网络」，选择「歌曲音乐」，选中第一首并按 **Enter** | `05-Song-Test.cmd` |
+| 游戏配乐 | 主菜单 → 游戏 → 华容道 → 经典关卡 → 第 1 关 | `02-Music-Test.cmd` |
+
+自动演示会从开机开始按固定时间发送按键。请先关闭已运行的模拟器，双击演示脚本后等约 25 秒，期间无需操作。若错过按键，可按表中步骤手动进入。
+
+**保存进度**　启动脚本默认不在退出时写回闪存。需要保留修改时，先备份 `app/roms`，然后在模拟器内按反引号键 <kbd>&#96;</kbd> 打开命令行，输入 `save_flash` 并回车。升级时请保留自己的镜像和存档。
+
+## 相对上游增加了什么
+
+对比基准为上游 [`new_main` 的 321c8ff](https://github.com/wangyu-/NC2000/commit/321c8ffc946ab8afdee56717fcaca11adb69ad45)。本分支沿用上游的主 CPU、存储、显示、文件管理器和其他机型的 SPDS104A 实现。
+
+| 改动 | 对 NC3000 的影响 |
+| --- | --- |
+| [SPCE061A 核心](dsp061/)与[主机接口](dsp061_bridge.cpp) | 运行 061 固件，模拟 unSP 指令、定时器、中断、串口握手和音频输出。使用 9.65 MHz 主机时钟，在测试镜像上通过第 9 项「SPCE061 检测」。 |
+| [串口分帧](dsp061/uart_frame.h)与[侧键扫描](io_new.cpp) | 区分音频数据和休眠命令，修复第一首歌曲播放约一秒后变成噪音、随后静音的问题。保留发音键和复读键的扫描逻辑。 |
+| [音频混合](sound.cpp)与播放优化 | 按解码时的采样率播完语音尾音。对 283D 固件限制 S600 语音增益以减少削顶，并在 MS01、A1600 和 S600 解码器等待时跳过重复计算，降低 CPU 占用。 |
+| [Windows 构建脚本](build.ps1)与[无窗口测试程序](headless/main_headless.cpp) | 支持 32 位和 64 位构建，可自动按键、导出原始 LCD 数据及 061 音频、检查播放队列。 |
+
+便携包也提供两组对照。运行 `03-Music-Baseline.cmd` 可与 `02-Music-Test.cmd` 比较等待循环优化前后的 CPU 占用。运行 `07-Word-Original-Gain.cmd` 可与 `06-Word-Test.cmd` 比较原始增益与防削顶效果。原始增益音量较大。
+
+## 从源码编译
+
+### Windows
+
+在 PowerShell 中检出本分支。仓库默认分支是 `new_main`，请明确指定 `nc3000`。
+
+```powershell
+git clone --branch nc3000 https://github.com/yao90s/NC2000.git
+Set-Location NC2000
+```
+
+准备带 GCC、G++ 的 [MinGW-w64 工具链](https://github.com/brechtsanders/winlibs_mingw/releases) 和 [SDL2 2.32.10 的 MinGW 开发包](https://www.libsdl.org/release/SDL2-devel-2.32.10-mingw.zip)。64 位构建使用 x86_64 POSIX 线程版。保留解压后的头文件和静态库，按下列结构整理到同一个目录。
+
+```text
+toolchain/
+├── mingw64/mingw64/bin/                 gcc.exe、g++.exe
+├── sdl2/SDL2-2.32.10/x86_64-w64-mingw32/
+│   ├── include/SDL2/                    SDL.h 等
+│   └── lib/                             libSDL2.a、libSDL2main.a 等
+├── mingw32/bin/                         仅 32 位构建需要
+└── sdl2_xp/i686-w64-mingw32/            仅 32 位构建需要，含 include 和 lib
+```
+
+如果工具链放在仓库根目录的 `toolchain` 下，直接执行下方命令。放在其他位置时，先用 `$env:NC2K_TOOLCHAIN = 'D:\toolchain'` 指向实际目录，或给脚本传入 `-Toolchain`。脚本用 64 位编译器的位置识别工具链根目录，因此构建 32 位版本时也需保留该目录。32 位兼容版使用 i686 编译器和 SDL2 2.0.22。
+
+```powershell
+.\build.ps1                 # 64 位图形版 nc2000.exe
+.\build.ps1 -Headless       # 64 位无窗口版 nc2000_headless.exe
+.\build.ps1 -XP             # 32 位图形版 nc2000_xp.exe
+.\build.ps1 -XP -Headless   # 32 位无窗口版 nc2000_xp_headless.exe
+```
+
+日常使用只需编译第一项。程序输出到仓库根目录。其他平台可参考 [CMakeLists.txt](CMakeLists.txt) 和[上游编译指南](https://github.com/wangyu-/NC2000/wiki/How-to-compile)，本次验证环境为 Windows。
+
+### 准备镜像并运行
+
+Git 仓库不包含 ROM 和 061 固件。可将便携包里的 `app/roms` 整个复制到仓库根目录，或使用自己设备的配套镜像。以下是本次验证的文件布局。
+
+| 相对路径 | 字节数 | 内容 |
+| --- | ---: | --- |
+| `roms/nc3000.nor` | 1,048,576 | NOR |
+| `roms/nc3000.nand0` | 33,792 | NAND 第 0 至 63 页 |
+| `roms/nc3000.nand` | 69,172,224 | NAND 第 64 页起的其余数据 |
+| `roms/dsp/061.dat` | 65,536 | SPCE061A 固件，测试版本为 283D |
+
+在仓库根目录运行，保留 `resource/` 和 `wqxhex.bin`。程序名称沿用上游的 `nc2000.exe`，机型由 `--nc3000` 选择。`--rom` 后填写三份镜像共用的路径前缀，省略扩展名。
+
+```powershell
+.\nc2000.exe --nc3000 --rom roms/nc3000 --dsp-fw roms/dsp/061.dat --port 0 --sdl-hint-render-driver software
+```
+
+这条命令与便携版一样使用软件渲染并关闭 UDP 监听。若能开机却没有语音和音乐，请检查控制台是否打印了 `[061] firmware loaded`，并确认固件的路径及大小。若开机画面异常，请检查两份 NAND 文件是否配套、页边界是否正确。
+
+### 无窗口回归测试
+
+以下命令使用上表中的镜像，自动进入「网络 → 歌曲音乐 → 第一首」，运行 36 秒模拟时间。测试使用虚拟音频设备，终端会逐秒显示混音统计。
+
+```powershell
+.\nc2000_headless.exe --nc3000 --rom roms/nc3000 --dsp-fw roms/dsp/061.dat --ms 36000 --hold 150 `
+  --press 6000 5 6 --press 12000 5 1 --press 13000 0 0 --press 14000 3 1 --press 15000 3 1 `
+  --press 16000 3 1 --press 17000 3 1 --press 18000 5 1 --press 19000 5 1 --mix-test
+```
+
+`--press` 后依次是按键时刻（毫秒）、矩阵行和列。歌曲稳定播放时，`[mix]` 中的 `starv+ 0` 表示该秒没有缺样。开机及菜单静音期间的累计值不能单独用来判断播放是否卡顿。
+
+更多资料见[实现与测试记录](NOTES.md)、[061 性能分析](docs/nc3000-wqx-web-061.md)和[按键映射](key_new.cpp)。
+
+---
+
+## 上游硬件资料与截图
+
+<details>
+<summary>NC2000 / NC2600 hardware overview (English)</summary>
+
 Retro device wqx nc2000/nc2600/nc1020 emulator, which emulates a 6502 SoC and peripherals. The emulator runs firmware dumped from physical device.
 
 Cross-platform, supports running on windows/linux/mac.
 
 nc2000/nc2600 is a series of 6502-based portable computer:
-<img width="700" alt="image" src="https://github.com/wangyu-/NC2000/assets/4922024/e9d5bca8-2824-442b-9e22-b13e5e4a0eb6"> 
+<img width="700" alt="image" src="https://github.com/wangyu-/NC2000/assets/4922024/e9d5bca8-2824-442b-9e22-b13e5e4a0eb6">
 <br>
 [image source](https://www.bilibili.com/video/BV1EW411C77i)
 
@@ -27,28 +137,11 @@ PCB layout:
 <br>
 <br>
 
-The rest of Readme is going to be in Chinese, there are a few more english materials in [wiki](https://github.com/wangyu-/NC2000/wiki).
+</details>
 
-# NC3000 / SPCE061A (branch `nc3000`)
+<details>
+<summary>展开查看上游模拟器截图</summary>
 
-This branch adds the NC3000's **SPCE061A** voice coprocessor on top of
-upstream's NC3000 shell (6502 SoC, NAND, keyboard, LCD).  The 061 core is
-vendored in `dsp061/`; it decodes S600/S200 speech and MS01/A1600 music and
-feeds the existing mixer, so NC3000 pronunciation and music work and self-test
-item 9 (`SPCE061检测`) passes.
-
-```powershell
-# needs the FULL 69,172,224-byte nand dump and the 64 KB 061 firmware dump
-.\nc2000.exe --nc3000 --rom roms/nc3000 --dsp-fw roms/dsp/061.dat
-
-.\build.ps1                 # nc2000.exe          (x64 GUI)
-.\build.ps1 -Headless       # nc2000_headless.exe (regression harness)
-```
-
-**Status, headless regression commands (dictionary / S600 / self-test),
-known issues and the debug switches are in [NOTES.md](NOTES.md).**
-
-# Screenshots
 <img width="812" alt="image" src="https://github.com/user-attachments/assets/541a872a-c93b-438b-9c44-86c8df19c784" />
 
 <img width="405" alt="image" src="https://github.com/user-attachments/assets/8946b77e-9426-4a52-8a29-f0f7e988c189" />
@@ -79,11 +172,14 @@ known issues and the debug switches are in [NOTES.md](NOTES.md).**
 <img width="270" alt="image" src="https://github.com/wangyu-/NC2000/assets/4922024/b699cf4a-4831-4203-9446-9b6f7f257caa">
 <img width="270" alt="image" src="https://github.com/wangyu-/NC2000/assets/4922024/07fc2e49-46f8-4d84-8402-7bbdbd33d239">
 
-# NC2000/1020Emu
+</details>
+
+## 上游机型与通用功能
 
 文曲星nc2000/nc2600/nc1020模拟器。跨平台，可以运行在windows/linux/mac。
 
-支持以下feature：
+### 通用功能
+
 * 运行从真机dump的rom
 * 兼容真机软件，和各种自制内核
 * 下载, 上传文件, 保存
@@ -104,10 +200,10 @@ known issues and the debug switches are in [NOTES.md](NOTES.md).**
 * 哈电族nc1020 `官方5.2`
 
 更多介绍见wiki [概述](https://github.com/wangyu-/NC2000/wiki/%E6%A6%82%E8%BF%B0)
-  
-# 按键
 
-特殊键：
+## NC2000 与 NC1020 按键
+
+NC3000 的发音键为 **Page Up**。以下是 NC2000 与 NC1020 的常用键位。
 
 ```
 英汉 名片 计算 行程 测验 时间 网络 ：F5~F11
@@ -124,23 +220,20 @@ on/off ： F12
 ```
 其他的键都跟直觉相符，与电脑上的同名键对应
 
-另:
 * `TAB`可以切换快进模式
 * <code>\`</code> 可以进入模拟器内置的命令行
 * SHIFT + <code>\`</code> 可以切至其它键位
 
 具体见wiki [模拟器键位](https://github.com/wangyu-/NC2000/wiki/%E6%A8%A1%E6%8B%9F%E5%99%A8%E9%94%AE%E4%BD%8D)
 
-# 模拟器参数
+## 模拟器参数
 
-### 切换型号和rom
-```
-nc2000 官方3.5:
- nc2000.exe --nc2000 --rom roms/nc2000
-nc2600 官方3.2:
- nc2000.exe --nc2000 --rom roms/nc2600
-nc1020 官方3.6:
- nc2000.exe --nc1020 --rom roms/nc1020
+### 切换型号和 ROM
+
+```powershell
+.\nc2000.exe --nc2000 --rom roms/nc2000  # NC2000 官方 3.5
+.\nc2000.exe --nc2000 --rom roms/nc2600  # NC2600 官方 3.2
+.\nc2000.exe --nc1020 --rom roms/nc1020  # NC1020 官方 3.6
 ```
 更多见wiki [切换不同机型和内核](https://github.com/wangyu-/NC2000/wiki/%E5%88%87%E6%8D%A2%E4%B8%8D%E5%90%8C%E6%9C%BA%E5%9E%8B%E5%92%8C%E5%86%85%E6%A0%B8)
 
@@ -162,7 +255,7 @@ nc2000.exe --rgb-scale 1,1,0.92
 
 #### 调整屏幕尺寸
 ```
-nc2000.exe --pixel-size 3 --gap-size 1 --lcd-scale 1      
+nc2000.exe --pixel-size 3 --gap-size 1 --lcd-scale 1
 ```
 每个wqx像素对应3个屏幕像素，wqx像素间隔对应1个屏幕像素，缩放1倍
 
@@ -170,13 +263,13 @@ nc2000.exe --pixel-size 3 --gap-size 1 --lcd-scale 1
 
 见wiki [模拟器参数](https://github.com/wangyu-/NC2000/wiki/%E6%A8%A1%E6%8B%9F%E5%99%A8%E5%8F%82%E6%95%B0)
 
-# 模拟器命令行
+## 模拟器命令行
 
 按<code>`</code>进入模拟的内置的命令行后，可以输入各种命令，如图：
 
 <img width="500" alt="image" src="https://github.com/user-attachments/assets/ab0955ee-38ec-4757-87fb-f99eb03c6210" />
 
-### 下载相关命令
+### 文件传输
 
 `mkdir dir1`：在文曲星当前目录内创建一个名为`dir1`的目录。(早期版本写作`create_folder`)
 
@@ -193,7 +286,7 @@ nc2000.exe --pixel-size 3 --gap-size 1 --lcd-scale 1
 2. 如何切换当前目录呢？ 你在文曲星上打开资源管理器，进入哪个目录，哪个目录就是你的当前目录。(命令`file_manager`或`f`可以快速打开文件管理器)
 3. `put`命令是把文件原封不动下载到文曲星。文曲星常见的bin是加密的，需要先解密才能传到文曲星上用。 见wiki [bin加密解密](https://github.com/wangyu-/NC2000/wiki/bin%E5%8A%A0%E5%AF%86%E8%A7%A3%E5%AF%86)
 
-### flash保存
+### 保存闪存
 
 `save_flash`:  把模拟器对nand和nor的修改保存到硬盘。  默认模拟器是不会写硬盘的。
 
@@ -203,11 +296,7 @@ nc2000.exe --pixel-size 3 --gap-size 1 --lcd-scale 1
 
 完整命令见wiki [模拟器命令](https://github.com/wangyu-/NC2000/wiki/%E6%A8%A1%E6%8B%9F%E5%99%A8%E5%91%BD%E4%BB%A4)
 
-# 编译
-
-见wiki [How to compile](https://github.com/wangyu-/NC2000/wiki/How-to-compile)
-
-# 代码基于以下项目
+## 代码基于以下项目
 
 **这个项目本质上是Sim800和Wayback800的fork：**
 
@@ -241,7 +330,6 @@ nc1020模拟器C++源码（`nc1020.cpp`, `nc1020.h`），在多个项目中出�
 
 此外，诗诺比对本项目提供了很多帮助，特此感谢。
 
-# Wiki
+## Wiki
 
 更多信息见wiki: https://github.com/wangyu-/NC2000/wiki/
-
