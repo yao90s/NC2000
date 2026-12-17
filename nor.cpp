@@ -19,13 +19,13 @@ static uint8_t& fp_type = nc2k_states.fp_type;
 //0xd0,0x07 ---->2000
 //0xfc,0x03 ---->1020
 //'J' --->简体
-uint8_t nor_info_block0[0x100]={
+uint8_t nor_info_block0[]={
 0xbd,0xf0,0xd4,0xb6,0xbc,0xfb,'N','C',0xd0,0x07,'J',0x01,0x02,0x03,0x04,0x01,0x01,0x01,0x01,
 0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,0xff,
 
 //0xbd,0xf0,0xd4,0xb6,0xbc,0xfb,
 };
-uint8_t nor_info_block[0x100];
+uint8_t nor_info_block[0x200];
 enum NOR_CMD{
     NONE=0,
     SW_ID=1,
@@ -40,6 +40,8 @@ enum NOR_CMD{
 };
 
 void InitNorInfoBlock(){
+    memset(nor_info_block, 0xff, sizeof(nor_info_block));
+    assert(sizeof(nor_info_block0) <= sizeof(nor_info_block));
     memcpy(nor_info_block, nor_info_block0, sizeof(nor_info_block0));
     if(nc1020mode){
         nor_info_block[8]=0xfc;
@@ -87,9 +89,13 @@ void LoadNor(){
 void SaveNor(string file)
 {
     if(file.empty()) { file = nc2k_rom.norFlashPath;}
-    else file+=+".nor";
+    else file+=".nor";
 	uint8_t* temp_buff = (uint8_t*)malloc(NOR_SIZE);
 	FILE* fp = fopen(file.c_str(), "wb");
+    if(!fp) {
+        printf("failed to open file [%s] for writing!\n", file.c_str());
+        exit(-1);
+    }
     if(nor_write_format== PHYSICAL_ORDER){
 	    ProcessBinaryLinear(temp_buff, nor_buff, NOR_SIZE);
     }
@@ -123,7 +129,7 @@ bool read_nor(uint16_t addr, uint8_t &value){
 
     if(fp_type==NOR_CMD::INFO_READ && fp_step ==3){
         //printf("read info_block fp_type=%d fp_step=%d addr=%04x\n",fp_type,fp_step,addr);
-        value=nor_info_block[addr%0x100];
+        value=nor_info_block[addr & 0x1ff];
         return true;
     }
     if(fp_type == NOR_CMD::SW_ID && fp_step==3){
@@ -133,7 +139,7 @@ bool read_nor(uint16_t addr, uint8_t &value){
             if(pc1000mode||nc3000mode){
                 value= 0xBF; //from wayback
             }else if(nc2000mode||nc1020mode){
-                value= 0xC7;// from datasheet but not sure if it's exactly same database
+                value= 0xC7;// from datasheet but not sure if it's exactly same datasheet
             }else assert(false);
             return true;
         }else if (addr==0x8001){
@@ -154,8 +160,8 @@ bool read_nor(uint16_t addr, uint8_t &value){
         if(debug_level>=1) printf("got NOR_CMD::POLL_STATUS, addr=%04x\n",addr);
         return true;
     }
-    if (((fp_type == NOR_CMD::BYTE_PROGRAM && fp_step == 4) ||
-		(fp_type == NOR_CMD::BLOCK_OR_MASS_ERASE && fp_step == 6))) {
+    if (((fp_type == NOR_CMD::BYTE_PROGRAM || fp_type == NOR_CMD::INFO_BYTE_PROGRAM) && fp_step == 4) ||
+		((fp_type == NOR_CMD::BLOCK_OR_MASS_ERASE || fp_type == NOR_CMD::INFO_OR_BMASS_ERASE) && fp_step == 6)) {
 		//fp_step = 0; //this doesn't respect datasheet??
         value=0x88;
 		return true;
@@ -189,11 +195,6 @@ void write_nor0(uint16_t addr,uint8_t value){
     if(nc2000mode||nc3000mode){
 		//assert(addr>=0x4000&& addr<=0xbfff);
 	}
-    if (bank_idx >= num_nor_pages) {
-        if(debug_level>=1) printf("oops, in nor write, bank_idx>=num_nor_pages, bank_idx=%02x\n",bank_idx);
-        //note: bank_idx is not really used in below code
-        return;
-    }
 
     //uint8_t* bank = nor_banks[bank_idx];
 
@@ -224,6 +225,8 @@ void write_nor0(uint16_t addr,uint8_t value){
         	case 0x88: fp_type = NOR_CMD::INFO_OR_BMASS_ERASE; break;
         	case 0x78: fp_type = NOR_CMD::INFO_READ; break;
             case 0x70: fp_type = NOR_CMD::POLL_STATUS; break;
+            case 0xb0: RATE_LIMIT_LOG(3000,5,"WARN: nor page program received, but it's not implemented"); break;
+            case 0xb8: RATE_LIMIT_LOG(3000,5,"WARN: nor info page program received, but it's not implemented"); break;
             //case 0xb0: fp_type = NOR_CMD::PAGE_PROGRAM; break;
             //case 0xb8: fp_type = NOR_CMD::INFO_PAGE_PROGRAM; break;
             //default: printf("no new fp type\n");
@@ -257,7 +260,8 @@ void write_nor0(uint16_t addr,uint8_t value){
             if(pc1000mode||nc3000mode) reset_nor_status();
             return;
         } else if (fp_type == NOR_CMD::INFO_BYTE_PROGRAM) {
-            nor_info_block[addr & 0xFF] &= value;
+            nor_info_block[addr & 0x1ff] &= value;
+            RATE_LIMIT_LOG(3000,5,"WARN: info byte program at addr=0x%04x, value=0x%02x", addr, value);
             fp_step = 4;
             if(pc1000mode||nc3000mode) reset_nor_status();
             return;
@@ -282,16 +286,16 @@ void write_nor0(uint16_t addr,uint8_t value){
         	for (uint32_t i=0; i<num_nor_pages; i++) {
                 memset(nor_banks[i], 0xFF, 0x8000);
             }
-            if (fp_type == 5) {
+            if (fp_type == NOR_CMD::INFO_OR_BMASS_ERASE) {
                 //if it's BMASS erase info block in addition erase info block
-                printf("[nor] wanna erase infoblock size 256\n");
-                memset(nor_info_block, 0xFF, 0x100);
+                printf("[nor] WARN: wanna erase infoblock size 512 (BMASS)\n");
+                memset(nor_info_block, 0xFF, sizeof(nor_info_block));
             }
             fp_step = 6;
             if(pc1000mode||nc3000mode) reset_nor_status();
             return;
         }
-        else if (fp_type == BLOCK_OR_MASS_ERASE) {
+        else if (fp_type == NOR_CMD::BLOCK_OR_MASS_ERASE) {
             if (value == 0x30) {
                 if(nc2000mode||nc1020mode){
                     printf("[nor] wanna erase size 2048, addr=0x%04x, bs=0x%02x\n",addr, ram_io[0x00]);
@@ -305,10 +309,10 @@ void write_nor0(uint16_t addr,uint8_t value){
                 if(pc1000mode||nc3000mode) reset_nor_status();
                 return;
             }
-        } else if (fp_type == INFO_OR_BMASS_ERASE) {
+        } else if (fp_type == NOR_CMD::INFO_OR_BMASS_ERASE) {
             if (value == 0x30) {
-                printf("[nor] wanna erase infoblock size 256 B\n");
-                memset(nor_info_block, 0xFF, 0x100);
+                printf("[nor] WARN: wanna erase infoblock size 512\n");
+                memset(nor_info_block, 0xFF, sizeof(nor_info_block));
                 fp_step = 6;
                 if(pc1000mode||nc3000mode) reset_nor_status();
                 return;
@@ -326,10 +330,13 @@ void write_nor0(uint16_t addr,uint8_t value){
     bool in_cmd_seq = (fp_step == 1 || fp_step == 2) ||
         ((fp_type == NOR_CMD::BLOCK_OR_MASS_ERASE || fp_type == NOR_CMD::INFO_OR_BMASS_ERASE) &&
          (fp_step == 3 || fp_step == 4 || fp_step == 5));
-    if (debug_level >= 1)
-        printf("[nor] unexpected flash write: addr=%04x value=%02x step=%d type=%d%s\n",
-               addr, value, fp_step, fp_type, in_cmd_seq ? "; resetting" : "");
-    if (in_cmd_seq) reset_nor_status();
+    if (in_cmd_seq) {
+        reset_nor_status();
+        RATE_LIMIT_LOG(3000,5,"[nor] ERR: error occurs when operate in flash! addr=%04x value=%02x; fp_step=%d tp_type=%d. reset!!",addr,value,fp_step,fp_type);
+    }
+    else{
+        RATE_LIMIT_LOG(3000,5,"[nor] ERR: error occurs when operate in flash! addr=%04x value=%02x; fp_step=%d tp_type=%d.",addr,value,fp_step,fp_type);
+    }
 }
 
 bool write_nor(uint16_t addr, uint8_t value){
@@ -343,67 +350,4 @@ bool write_nor(uint16_t addr, uint8_t value){
     if (!in_nor_range(addr)) return false;
     write_nor0(addr,value);
     return true;
-}
-
-//only used to run the bad dumped nc1020tw rom, not needed for normal rom. disabled by default
-void try_fix_nc1020tw_baddump(){
-    //this rom is a bad dump, some bytes are erased to 00. 
-    //here doing dynamic patch to fix it
-    if(nc1020tw_mode){
-        nor_buff[32758]=0xe0; //fix boot vector
-        
-        nor_buff[0x00]=0x60; // nor header
-        nor_buff[0x01]=0xea;
-
-        nor_buff[0x02]=0x06; // int $c201
-        nor_buff[0x03]=0xd2;
-
-        nor_buff[0x04]=0x48; // int $c202
-        nor_buff[0x05]=0xd2;
-
-        nor_buff[0x06]=0xa9; // int $c203
-        nor_buff[0x07]=0xd1;
-
-        nor_buff[0x0a]=0xb6; // fix int $c205
-        nor_buff[0x0b]=0xc0;
-
-        nor_buff[0x0c]=0xd5; // fix int $c206
-        nor_buff[0x0d]=0xc6;
-
-        nor_buff[0x0e]=0x61; // fix int $c207
-        nor_buff[0x0f]=0xc7;
-
-        assert(nor_buff[16390]==0x13);
-        nor_buff[16391]=0xc2;
-        nor_buff[16392]=0xd3;
-        nor_buff[16393]=0xc2;
-        nor_buff[16394]=0xb5;
-        assert(nor_buff[16395]==0xc2);
-
-
-        int addr=28638;
-        assert(nor_buff[addr]==0x48);
-        nor_buff[addr++]=0x48;
-        assert(nor_buff[addr]==0x29);
-        nor_buff[addr++]=0x29;
-        nor_buff[addr++]=0x3f;
-        nor_buff[addr++]=0x0a;
-        nor_buff[addr++]=0xaa;
-        nor_buff[addr++]=0xbd;
-        nor_buff[addr++]=0x2f;
-        nor_buff[addr++]=0xf4;
-        nor_buff[addr++]=0x8d;
-        nor_buff[addr++]=0xb2;
-        nor_buff[addr++]=0x04;
-        nor_buff[addr++]=0xa9;
-        nor_buff[addr++]=0x00;
-        nor_buff[addr++]=0x38;
-        nor_buff[addr++]=0xed;
-        nor_buff[addr++]=0xb2;
-        nor_buff[addr++]=0x04;
-        nor_buff[addr++]=0x8d;
-        nor_buff[addr++]=0xb2;
-        nor_buff[addr++]=0x04;
-
-    }
 }

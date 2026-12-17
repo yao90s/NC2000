@@ -15,7 +15,6 @@ bool nc1020tw_mode =false;
 
 CpuVersion cpu_version = CPU_HANDYPSP;
 CpuLoopVersion cpu_loop_version = CPU_RUN3;
-IoVersion io_version = IO_V2;
 
 NorFormat nor_read_format = NorFormat::PHYSICAL_ORDER;
 NorFormat nor_write_format = NorFormat::PHYSICAL_ORDER;
@@ -43,12 +42,12 @@ u64_t tick=0;  //tick is mostly for debug
 
 bool enable_dyn_debug=false;
 int enable_dyn_debug_next_n=0;
+int enable_dyn_debug_next_n_default=100*1000000;
 bool enable_quit_after_debug_next_n=false;
 
 
 bool enable_debug_nand=false;
 
-bool enable_debug_switch=false;
 bool enable_debug_pc=false;
 bool enable_oops=false;
 bool enable_inject=false;
@@ -78,8 +77,7 @@ emulation parameter
 */
 uint32_t SLICE_INTERVAL= 1;  //unit ms
 uint32_t power_save_interval=1200;
-uint32_t cpu_batch=64;
-uint32_t mi_clear_delay_value=1;
+uint32_t cpu_batch=32;
 bool enable_keepon = true;
 bool enable_auto_time_sync= true;
 
@@ -104,16 +102,8 @@ double oc_factor=1.0;
 
 //uint32_t static_multipler;
 uint32_t CYCLES_SECOND;
-uint32_t UNKNOWN_TIMER_FREQ;
-uint32_t TIMER0_FREQ;
-uint32_t TIMER1_FREQ;
-uint32_t TIMEBASE_FREQ;
-uint32_t CYCLES_UNKNOWN_TIMER;
-uint32_t CYCLES_TIMER0;
-uint32_t CYCLES_TIMER1;
-uint32_t CYCLES_TIMEBASE;
-uint32_t CYCLES_TIMER1_SPEED_UP;
-uint32_t CYCLES_NMI;
+uint32_t LEGACY_CYCLES_UNKNOWN_TIMER;
+uint32_t LEGACY_CYCLES_TIMEBASE;
 uint32_t CYCLES_MS;
 /*
 ===================
@@ -167,6 +157,7 @@ bool ctrl_down =false;
 int battery_level=11;
 int battery_level_nc3000=28;
 bool patch_nc1020tw_nor=false;
+bool repair_mode=false;
 
 bool patch_table_experiment=false;
 
@@ -188,28 +179,16 @@ void init_parameters(){
     /* NC3000: the real SPDC1064 runs at 9.65 MHz, measured from the device's
      * own prompt-tone recording (two tones at 4223/6509 Hz and a 114.7-119.7 ms
      * low note reproduce within 0.1% at 9.65 MHz, and are 6% high at 10.24 MHz
-     * and 1.53x high at 14.7456 MHz).  Override with --mclk. */
-    CYCLES_SECOND = 3686400*(pc1000mode) + 5120*1000*(nc1020mode||nc2000mode)+9650*1000*nc3000mode;
+     * and 1.53x high at 14.7456 MHz). */
+    CYCLES_SECOND = 3686400*(pc1000mode||nc1020mode) + 4915200*(nc2000mode) + 9650000*nc3000mode;
     CYCLES_SECOND *= oc_factor;
     CYCLES_MS = CYCLES_SECOND / 1000;
     printf("cycles per second is %d\n",CYCLES_SECOND);
     
     // below are not used in new cpu loop,
     // but they are kept for old cpu loop for compare
-    UNKNOWN_TIMER_FREQ = 2;
-    TIMER0_FREQ = 2; //not used now
-    TIMER1_FREQ = 200;//not used now
-    TIMEBASE_FREQ = 250;
-    CYCLES_UNKNOWN_TIMER = CYCLES_SECOND / UNKNOWN_TIMER_FREQ;
-    // cpu cycles per timer0 period (1/2 s).
-    CYCLES_TIMER0 = CYCLES_SECOND / TIMER0_FREQ;
-    // cpu cycles per timer1 period (1/256 s).
-    CYCLES_TIMER1 = CYCLES_SECOND / TIMER1_FREQ;
-    CYCLES_TIMEBASE = CYCLES_SECOND / TIMEBASE_FREQ;
-    // speed up
-    CYCLES_TIMER1_SPEED_UP = CYCLES_SECOND / TIMER1_FREQ / 20;
-    // cpu cycles per ms (1/1000 s).
-    CYCLES_NMI = CYCLES_SECOND / 2;
+    LEGACY_CYCLES_UNKNOWN_TIMER = CYCLES_SECOND / 2;
+    LEGACY_CYCLES_TIMEBASE = CYCLES_SECOND / 250;
 
 
     /*
@@ -222,8 +201,7 @@ void init_parameters(){
     //this is the nand pages of 528byte each
     num_nand_pages = 0+ uint32_t(nc2000mode)*65536  + uint32_t(nc3000mode)*65536*2;
 
-    //const uint32_t num_nor_pages =0x20;
-    num_rom_pages =0x300;
+    num_rom_pages = 0x300;
     ROM_SIZE = 0x8000 * num_rom_pages;
     NOR_SIZE = 0x8000 * num_nor_pages;
 
@@ -265,7 +243,7 @@ void read_file(string name,vector<char> &v){
     int fsize = ftell(f);
     fseek(f, 0, SEEK_SET);  /* same as rewind(f); */
     v.resize(fsize);
-    fread(&v[0], fsize, 1, f);
+    if(fsize > 0) fread(&v[0], fsize, 1, f);
     fclose(f);
 }
 
@@ -278,7 +256,7 @@ int read_file_noexit(string name,vector<char> &v){
     int fsize = ftell(f);
     fseek(f, 0, SEEK_SET);  /* same as rewind(f); */
     v.resize(fsize);
-    fread(&v[0], fsize, 1, f);
+    if(fsize > 0) fread(&v[0], fsize, 1, f);
     fclose(f);
     return 0;
 }

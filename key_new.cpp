@@ -1,14 +1,12 @@
-#include <SDL2/SDL.h>
 #include "comm.h"
 #include <SDL_keyboard.h>
 #include <SDL_keycode.h>
 #include <map>
-#include "compare/pc1000bus.h"
 #include "console.h"
 #include "state.h"
 #include "NekoDriverIO.h"
+#include "nc2000.h"
 using namespace std;
-extern BusPC1000 *bus_pc1000;
 extern nc2k_states_t nc2k_states;
 static uint8_t * ext_reg=nc2k_states.ext_reg;
 
@@ -433,11 +431,7 @@ pair<int,int> map_key_wayback(int32_t sym){
 
 void SetKeyWayback(int code_y,int code_x, bool down_or_up){
   if(pc1000mode){
-    //todo not really works
-    if(code_x==0 && code_y==0 && down_or_up){
-      void warm_reset_if_clkoff();
-      warm_reset_if_clkoff();
-    }
+    //todo: hotkey wake up
   }
   if(nc3000mode){
       if(code_x==0 && code_y==4 && down_or_up){
@@ -463,8 +457,7 @@ void handle_key_wayback(signed int sym, bool key_down){
         }
         if(sym==SDLK_F12 && shift_down&& ctrl_down){ // shift+ctrl+F12 triggers reset button
             if(key_down==1){
-              void cold_reset();
-              cold_reset();
+              nc2k_cold_reset();
             }
             return;
         }
@@ -473,7 +466,7 @@ void handle_key_wayback(signed int sym, bool key_down){
         }*/
         auto value=map_key_wayback(sym);
         if(getenv("NC3_DBG")) { printf("[key] sym=%d -> (%d,%d) %s\n", sym, value.first, value.second, key_down?"down":"up"); fflush(stdout); }
-        if(nc1020mode && sym==SDLK_F12 ){
+        if((nc1020mode||pc1000mode) && sym==SDLK_F12 ){
           //nc1020's on/off is not on the 8x8 keyboard scanning matrix, it is an independent pin
           uint8_t* ram_io=nc2k_states.ram_io;
           if(key_down){
@@ -488,18 +481,11 @@ void handle_key_wayback(signed int sym, bool key_down){
         }
         if(value.first!=-1 && value.second!=-1){
           SetKeyWayback(value.first,value.second, key_down); //set up the 8x8 key scan matrix
-          if(bus_pc1000){ //for compatibility with pc1000emux bus
-            if(key_down){
-              bus_pc1000->keyDown2(value.first, value.second);
-            }else{
-              bus_pc1000->keyUp();
-            }
-          }
         }
         if(log_on_key_press==1 &&sym != SDLK_F11 || (log_on_key_press >1 && sym== log_on_key_press)){
           // --log-on-key-press, enable logging for debug when interested key is pressed
           if(key_down && shift_down){
-            enable_dyn_debug_next_n=100*1000000;
+            enable_dyn_debug_next_n=enable_dyn_debug_next_n_default;
           }
         }
         switch ( sym) {

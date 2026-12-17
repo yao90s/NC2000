@@ -27,22 +27,22 @@ static bool &timer0run= nc2k_states.timer0run;
 static bool &timer1run_tmie= nc2k_states.timer1run_tmie;
 static unsigned char *zpioregs=nc2k_states.ram_io;
 
-static int &gDeadlockCounter = nc2k_states.gDeadlockCounter;
+static int &gDeadlockCounter = nc2k_states.LEGACY_gDeadlockCounter;
 
 static u64_t& cycles = nc2k_states.cycles;
 //static bool& should_irq = nc1020_states.should_irq;
-static bool& timer0_toggle = nc2k_states.timer0_toggle;
-static u64_t& unknown_timer_cycles = nc2k_states.unknown_timer_cycles;
-static u64_t& timer0_cycles = nc2k_states.timer0_cycles;
-static u64_t& timer1_cycles = nc2k_states.timer1_cycles;
-static u64_t& timebase_cycles = nc2k_states.timebase_cycles;
+static bool& timer0_toggle = nc2k_states.LEGACY_timer0_toggle;
+static u64_t& unknown_timer_cycles = nc2k_states.LEGACY_unknown_timer_cycles;
+static u64_t& timer0_cycles = nc2k_states.LEGACY_timer0_cycles;
+static u64_t& timer1_cycles = nc2k_states.LEGACY_timer1_cycles;
+static u64_t& timebase_cycles = nc2k_states.LEGACY_timebase_cycles;
 
-static u64_t& nmi_cycles = nc2k_states.nmi_cycles;
+static u64_t& nmi_cycles = nc2k_states.LEGACY_nmi_cycles;
 
-static bool& should_wake_up = nc2k_states.should_wake_up;
+static bool& should_wake_up = nc2k_states.LEGACY_should_wake_up;
 
 void AdjustTime(){ //legacy code, only used in old cpu loop
-	uint8_t* clock_buff = nc2k_states.clock_buff;
+	uint8_t* clock_buff = nc2k_states.LEGACY_clock_buff;
     if (++ clock_buff[0] >= 60) {
         clock_buff[0] = 0;
         if (++ clock_buff[1] >= 60) {
@@ -56,8 +56,8 @@ void AdjustTime(){ //legacy code, only used in old cpu loop
 }
 
 bool IsCountDown(){//legacy code, only used in old cpu loop
-	uint8_t* clock_buff = nc2k_states.clock_buff;
-	uint8_t& clock_flags = nc2k_states.clock_flags;
+	uint8_t* clock_buff = nc2k_states.LEGACY_clock_buff;
+	uint8_t& clock_flags = nc2k_states.LEGACY_clock_flags;
     if (!(clock_buff[10] & 0x02) ||
         !(clock_flags & 0x02)) {
         return false;
@@ -164,22 +164,21 @@ void cpu_run(){ //legacy cpu loop1, not suggested to use unless for comparison a
 		}
 
 		if(enable_debug_pc||enable_dyn_debug){
-			uint8_t & Peek16Debug(uint16_t addr);
 			unsigned char buf[10];
 			auto &reg_pc=cpu->PC;
-			buf[0]=Peek16Debug(reg_pc);
-			buf[1]=Peek16Debug(reg_pc+1);
-			buf[2]=Peek16Debug(reg_pc+2);
+			buf[0]=Peek16(reg_pc);
+			buf[1]=Peek16(reg_pc+1);
+			buf[2]=Peek16(reg_pc+2);
 			buf[3]=0;
 			printf("tick=%lld ",tick /*, reg_pc*/);
-			printf("%02x %02x %02x %02x; ",Peek16Debug(reg_pc), Peek16Debug(reg_pc+1),Peek16Debug(reg_pc+2),Peek16Debug(reg_pc+3));
+			printf("%02x %02x %02x %02x; ",Peek16(reg_pc), Peek16(reg_pc+1),Peek16(reg_pc+2),Peek16(reg_pc+3));
 			printf("bs=%02x roa_bbs=%02x ramb=%02x zp=%02x reg=%02x,%02x,%02x,%02x,%03o  pc=%s",ram_io[0x00], ram_io[0x0a], ram_io[0x0d], ram_io[0x0f],mA,mX,mY,mSP,PS(),disassemble_next(buf,reg_pc).c_str());
 			printf("\n");
 
 			//getchar();		
 		}
 
-		uint32_t CpuTicks = CpuExecute();
+		uint32_t CpuTicks = LEGACY_CpuExecute();
 		cycles+=CpuTicks;
 
 		if(nc2000mode||nc3000mode){
@@ -190,7 +189,7 @@ void cpu_run(){ //legacy cpu loop1, not suggested to use unless for comparison a
 		//don't use magic number
 		//if (gDeadlockCounter == 6000) {
 		if ((nc2000mode||nc3000mode||pc1000mode) && cycles >= timebase_cycles) {
-			timebase_cycles += CYCLES_TIMEBASE;
+			timebase_cycles += LEGACY_CYCLES_TIMEBASE;
 			// overflowed
 			gDeadlockCounter = 0;
 			if ((gThreadFlags & 0x80u) == 0) {
@@ -204,7 +203,7 @@ void cpu_run(){ //legacy cpu loop1, not suggested to use unless for comparison a
 				zpioregs[io02_timer0_val] |= 0x1; // [io01+1] Timer0 bit1 = 1
 				gThreadFlags &= 0xFF7F;      // remove 0x80 | 0x10
 				//mPC = *(unsigned short*)&pmemmap[mapE000][0x1FFC];
-				mPC = Peek16(0xFFFC);
+				mPC = PeekW(0xFFFC);
 			}
 		} else {
 			needirq = KeepTimer01(CpuTicks);
@@ -216,7 +215,7 @@ void cpu_run(){ //legacy cpu loop1, not suggested to use unless for comparison a
 		}
 
 		if ((nc1020mode) && cycles >= unknown_timer_cycles) {
-			unknown_timer_cycles += CYCLES_UNKNOWN_TIMER;
+			unknown_timer_cycles += LEGACY_CYCLES_UNKNOWN_TIMER;
 			timer0_toggle = !timer0_toggle;
 			if (!timer0_toggle) {
 				AdjustTime();
@@ -225,15 +224,15 @@ void cpu_run(){ //legacy cpu loop1, not suggested to use unless for comparison a
 				ram_io[0x3D] = 0;
 			} else {
 				ram_io[0x3D] = 0x20;
-				nc2k_states.clock_flags &= 0xFD;
+				nc2k_states.LEGACY_clock_flags &= 0xFD;
 			}
 			//g_irq = true;
 		}
 
 		if ((nc1020mode) && cycles >= timebase_cycles) {
-			timebase_cycles += CYCLES_TIMEBASE;
+			timebase_cycles += LEGACY_CYCLES_TIMEBASE;
 
-			nc2k_states.clock_buff[4] ++;
+			nc2k_states.LEGACY_clock_buff[4] ++;
 			if (should_wake_up) {
 				should_wake_up = false;
 				ram_io[0x01] |= 0x01;
@@ -287,14 +286,13 @@ void cpu_run2(){ //legacy cpu loop2, not suggested to use unless for comparison 
 	}
 
 	if(enable_debug_pc||enable_dyn_debug){
-		uint8_t & Peek16Debug(uint16_t addr);
 		unsigned char buf[10];
-		buf[0]=Peek16Debug(cpu->PC);
-		buf[1]=Peek16Debug(cpu->PC+1);
-		buf[2]=Peek16Debug(cpu->PC+2);
+		buf[0]=Peek16(cpu->PC);
+		buf[1]=Peek16(cpu->PC+1);
+		buf[2]=Peek16(cpu->PC+2);
 		buf[3]=0;
 		printf("tick=%lld ",tick /*, reg_pc*/);
-		printf("%02x %02x %02x %02x; ",Peek16Debug(cpu->PC), Peek16Debug(cpu->PC+1),Peek16Debug(cpu->PC+2),Peek16Debug(cpu->PC+3));
+		printf("%02x %02x %02x %02x; ",Peek16(cpu->PC), Peek16(cpu->PC+1),Peek16(cpu->PC+2),Peek16(cpu->PC+3));
 		printf("bs=%02x roa_bbs=%02x ramb=%02x zp=%02x reg=%02x,%02x,%02x,%02x,%03o  pc=%s",ram_io[0x00], ram_io[0x0a], ram_io[0x0d], ram_io[0x0f],cpu->A,cpu->X,cpu->Y,cpu->SP,cpu->P(),disassemble_next(buf,cpu->PC).c_str());
 		printf("\n");
 
@@ -310,7 +308,7 @@ void cpu_run2(){ //legacy cpu loop2, not suggested to use unless for comparison 
 	//don't use magic number
 	//if (gDeadlockCounter == 6000) {
 	if ((nc2000mode||nc3000mode||pc1000mode) && cycles >= timebase_cycles) {
-		timebase_cycles += CYCLES_TIMEBASE;
+		timebase_cycles += LEGACY_CYCLES_TIMEBASE;
 		// overflowed
 		gDeadlockCounter = 0;
 		if ((gThreadFlags & 0x80u) == 0) {
@@ -324,7 +322,7 @@ void cpu_run2(){ //legacy cpu loop2, not suggested to use unless for comparison 
 			zpioregs[io02_timer0_val] |= 0x1; // [io01+1] Timer0 bit1 = 1
 			gThreadFlags &= 0xFF7F;      // remove 0x80 | 0x10
 			//mPC = *(unsigned short*)&pmemmap[mapE000][0x1FFC];
-			mPC = Peek16(0xFFFC);
+			mPC = PeekW(0xFFFC);
 		}
 	} else {
 		needirq = KeepTimer01(CpuTicks);
@@ -336,7 +334,7 @@ void cpu_run2(){ //legacy cpu loop2, not suggested to use unless for comparison 
 	}
 
 	if ((nc1020mode) && cycles >= unknown_timer_cycles) {
-		unknown_timer_cycles += CYCLES_UNKNOWN_TIMER;
+		unknown_timer_cycles += LEGACY_CYCLES_UNKNOWN_TIMER;
 		timer0_toggle = !timer0_toggle;
 		if (!timer0_toggle) {
 			AdjustTime();
@@ -345,13 +343,13 @@ void cpu_run2(){ //legacy cpu loop2, not suggested to use unless for comparison 
 			ram_io[0x3D] = 0;
 		} else {
 			ram_io[0x3D] = 0x20;
-			nc2k_states.clock_flags &= 0xFD;
+			nc2k_states.LEGACY_clock_flags &= 0xFD;
 		}
 		//g_irq = true;
 	}
 	if ((nc1020mode) && cycles >= timebase_cycles) {
-		timebase_cycles += CYCLES_TIMEBASE;
-		uint32_t hack1020_cnt= cycles/CYCLES_TIMEBASE;
+		timebase_cycles += LEGACY_CYCLES_TIMEBASE;
+		uint32_t hack1020_cnt= cycles/LEGACY_CYCLES_TIMEBASE;
 		// cheat boot program to pass
 		if(hack1020_cnt%20==10){
 				ram_io[0x0c]|=0x01;
@@ -359,7 +357,7 @@ void cpu_run2(){ //legacy cpu loop2, not suggested to use unless for comparison 
 		else{
 				ram_io[0x0c]&=0xfe;
 		}
-		nc2k_states.clock_buff[4] ++;
+		nc2k_states.LEGACY_clock_buff[4] ++;
 		if (should_wake_up) {
 			should_wake_up = false;
 			ram_io[0x01] |= 0x01;

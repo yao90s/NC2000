@@ -261,10 +261,10 @@ int main(int argc, char *argv[])
         }
     }
     if (dump_lcd) {
-        uint8_t buf[1600];
+        uint8_t buf[sizeof lcd_buf];
         if (CopyLcdBuffer(buf)) {
             FILE *f = fopen(dump_lcd, "wb");
-            if (f) { fwrite(buf, 1, sizeof buf, f); fclose(f); printf("[dump-lcd] wrote %s\n", dump_lcd); }
+            if (f) { fwrite(buf, 1, get_lcd_segment_size() * (SCREEN_HEIGHT / 8), f); fclose(f); printf("[dump-lcd] wrote %s\n", dump_lcd); }
         }
     }
     return 0;

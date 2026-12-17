@@ -15,6 +15,8 @@ extern "C" {
 #include <stdlib.h>
 #include <stdint.h>
 #include "state.h"
+#include "mem.h"
+#include "nand.h"
 
 #define qDebug(...)
 
@@ -25,8 +27,8 @@ bool &timer0run = nc2k_states.timer0run;
 bool &timer1run_tmie = nc2k_states.timer1run_tmie;
 
 // WQXSIM
-bool &timer0waveoutstart = nc2k_states.timer0waveoutstart;
-int &prevtimer0value = nc2k_states.prevtimer0value;
+//bool &timer0waveoutstart = nc2k_states.timer0waveoutstart;
+//int &prevtimer0value = nc2k_states.prevtimer0value;
 unsigned short &gThreadFlags = nc2k_states.gThreadFlags;
 //unsigned char* gGeneralCtrlPtr;
 //unsigned short mayGenralnClockCtrlValue;
@@ -37,8 +39,8 @@ bool &rw0f_b4_DIR00 = nc2k_states.rw0f_b4_DIR00;
 bool &rw0f_b5_DIR01 = nc2k_states.rw0f_b5_DIR01;
 bool &rw0f_b6_DIR023 = nc2k_states.rw0f_b6_DIR023; // 02 03
 bool &rw0f_b7_DIR047 = nc2k_states.rw0f_b7_DIR047; // 04 05 06 07
-bool &rw0f_b3_SH = nc2k_states.rw0f_b3_SH;    // Sample & Hold for A/D
-BYTE &rw0f_b02_ZB02 = nc2k_states.rw0f_b02_ZB02; // b0..b2 (RESCPUB)
+//bool &rw0f_b3_SH = nc2k_states.rw0f_b3_SH;    // Sample & Hold for A/D
+//BYTE &rw0f_b02_ZB02 = nc2k_states.rw0f_b02_ZB02; // b0..b2 (RESCPUB)
 
 // (O/P) io_general_ctrl
 bool &w04_b7_EPOL = nc2k_states.w04_b7_EPOL;   // 外部中断 (P40 OR P41 OR P00) 极性
@@ -59,9 +61,8 @@ BYTE &r08_port0_ID = nc2k_states.r08_port0_ID;  // input data
 
 BYTE &w09_port1_OL = nc2k_states.w09_port1_OL;
 BYTE &r09_port1_ID = nc2k_states.r09_port1_ID;
-static uint8_t * ram_io=nc2k_states.ram_io;
-// Temp
-static unsigned char *zpioregs=ram_io;
+
+static unsigned char *zpioregs = nc2k_states.ram_io;
 
 //timer01_u* rw023_timer01val = (timer01_u*)&zpioregs[io02_timer0_val];
 
@@ -73,7 +74,7 @@ BYTE &w0c_b345_TMS = nc2k_states.w0c_b345_TMS;       // 其他模式下4个bit�
 int &timer0ticks = nc2k_states.timer0ticks;
 int &timer1ticks = nc2k_states.timer1ticks;
 
-BYTE &w01_int_enable = nc2k_states.w01_int_enable;
+//BYTE &w01_int_enable = nc2k_states.w01_int_enable;
 
 /* NC3000: port 6 drives the other 4 keyboard column lines */
 BYTE &w1e_port6_OL = nc2k_states.w1e_port6_OL;  //added for nc3000
@@ -124,6 +125,7 @@ BYTE __iocallconv Read06StopTimer1( BYTE ) // 06
     return zpioregs[io03_timer1_val];
 }
 
+/*
 bool &lcdoffshift0flag = nc2k_states.lcdoffshift0flag;
 
 // CKS P
@@ -153,6 +155,7 @@ void __iocallconv Write05ClockCtrl( BYTE write, BYTE value )
     zpioregs[io05_clock_ctrl] = value;
     (void)write;
 }
+*/
 
 unsigned short &lcdbuffaddr = nc2k_states.lcdbuffaddr;
 unsigned short &lcdbuffaddrmask = nc2k_states.lcdbuffaddrmask;
@@ -165,6 +168,9 @@ void __iocallconv Write06LCDStartAddr( BYTE write, BYTE value ) // 06
     unsigned short t = (value << 4);
     lcdbuffaddr &= ~0x0FF0; // 去掉中间8bit
     lcdbuffaddr |= t;
+    if(debug_level>=1){
+        printf("LC0 to LC7 set to %x\n",value);
+    }
     ////printf("ggv wanna change lcdbuf address to 0x%04x in io06\n", lcdbuffaddr & lcdbuffaddrmask);
     zpioregs[io06_lcd_config] = value;
     //lcdbuffaddr = t;
@@ -180,6 +186,9 @@ void __iocallconv Write0CTimer01Control( BYTE write, BYTE value ) // 0C
     //t = t | (zpioregs[io06_lcd_config] << 4); // lc4~lc11
     lcdbuffaddr &= ~0x3000;
     lcdbuffaddr |= t;
+    if(debug_level>=1){
+        printf("LC8 LC9 set to %x\n", (value & 0x3));
+    }
     ////printf("ggv wanna change lcdbuf address to 0x%04x in io0C\n", lcdbuffaddr & lcdbuffaddrmask);
     //qDebug("ggv also wanna change timer settings to 0x%02x.", (value & 0xC));
     w0c_b67_TMODESL = value >> 6;
@@ -195,6 +204,7 @@ void __iocallconv Write0CTimer01Control( BYTE write, BYTE value ) // 0C
     (void)write;
 }
 
+/*
 void __iocallconv Write20JG( BYTE write, BYTE value )
 {
     // SPDC1016
@@ -210,8 +220,10 @@ void __iocallconv Write20JG( BYTE write, BYTE value )
     }
     (void)write;
 }
+*/
 
 
+/*
 void __iocallconv Write23Unknow( BYTE write, BYTE value )
 {
     // SPDC1023
@@ -278,6 +290,7 @@ void __iocallconv Write23Unknow( BYTE write, BYTE value )
     zpioregs[io23_unknow] = value;
     (void)write;
 }
+*/
 
 // timer的值似乎是浮动的. 也就是02的值再变, 在用start时候也变回写入值? (假设错误, 都变0, 除了TMODE0以外)
 //void __iocallconv Write02Timer0Value( BYTE write, BYTE value )
@@ -467,15 +480,18 @@ void UpdateKeypadRegisters()
     // 设port0/port1都有下拉电阻, 并且输入没有锁存. 也即如果设置为输入, 没有导电橡胶从别的线路拉高时候, 自动会变0
     // 计算可以用2种方法, 1, 循环matrix, 对每个节点求传导. 2循环
     unsigned char port1control = w15_port1_DIR107;
+    unsigned char port1_gpio_mask = (w04_b46_PTYPE == 0) ? 0xFF : ((w04_b46_PTYPE == 5) ? 0xF0 : 0x00); // new code, w04_b46_PTYPE logic moved inside
     unsigned char port0control = rw0f_b4_DIR00 << 4 | rw0f_b5_DIR01 << 5 | rw0f_b6_DIR023 << 6 | rw0f_b7_DIR047 << 7;// // b4~b7
     if(enable_key_debug_once){
         printf("[key_debug] port1control=%02x, port0control=%02x\n", port1control, port0control);
     }
     unsigned char port1controlbit = 1; // aka, y control bit
-    unsigned char tmpdest0 = 0, tmpdest1 = 0;
+    //unsigned char tmpdest0 = 0, tmpdest1 = 0;      //original wayback only 1 tmpdest0 for driven high
+    unsigned char tmpdest0_hi = 0, tmpdest0_lo = 0, tmpdest1 = 0;// tmpdest0_hi: driven high (for default pull-low pins); tmpdest0_lo: driven low (for default pull-high pins)
+    unsigned char port0_pullup = 0;
     if(use_pull_high_emulation){
         if(nc1020mode||nc2000mode){//handle port0 pull high
-                tmpdest0 = (~ext_reg[0x24])&0xf;
+            port0_pullup = (~ext_reg[0x24]) & 0x0f;
         }
     }
     unsigned short tmpp30tv = 0;
@@ -494,6 +510,9 @@ void UpdateKeypadRegisters()
             if (yreceive == false) {
                 qDebug("yreceive:%d", yreceive);
             }
+        } else if(!(port1_gpio_mask & port1controlbit)){ // new code, w04_b46_PTYPE logic moved inside
+            port1controlbit = port1controlbit << 1;
+            continue;
         }
         unsigned char xbit = 1;
         for (int x = 0; x < 8; x++) {
@@ -520,11 +539,13 @@ void UpdateKeypadRegisters()
                 // Special P30 "row"
                 if (x == 0) {
                     // P10
-                    xsend = port1control & 1;
+                    //xsend = port1control & 1; //original wayback
+                    xsend = (port1control & port1_gpio_mask) & 1;  //new code
                 }
                 if (x == 1) {
                     // P11
-                    xsend = port1control & 2;
+                    //xsend = port1control & 2; //original wayback
+                    xsend = (port1control & port1_gpio_mask) & 2;  //new code
                 }
                 if (x == 2) {
                     // on/off is GNDxP30, confirmed by CC800 PCB scan, thx Sailor-HB
@@ -536,13 +557,10 @@ void UpdateKeypadRegisters()
                     // port1y-> port0x, and x is receive
                     if (keypadmatrix[y][x]==1 ) {
                         if((port1data & port1controlbit) != 0){
-                            tmpdest0 |= xbit;
-                        }else if(use_pull_high_emulation){//needed by the pull high case
-                            if(nc1020mode||nc2000mode){
-                                if(xbit &0x0f && (ext_reg[0x24] & xbit) ==0){//in theory this if is not needed
-                                    tmpdest0 &= ~xbit;
-                                }
-                            }
+                            //tmpdest0 |= xbit;        //original wayback only 1 tmpdest0 for driven high
+                            tmpdest0_hi |= xbit;       //new code for driven high
+                        }else{
+                            tmpdest0_lo |= xbit;       //new code for driven low
                         }
                     }
                 } else {
@@ -579,6 +597,9 @@ void UpdateKeypadRegisters()
         }
         port1controlbit = port1controlbit << 1;
     }
+    // Pull-up pins default to 1 (pulled low by 0); pull-down pins default to 0 (pulled high by 1)
+    unsigned char tmpdest0 = (port0_pullup & ~tmpdest0_lo) | (~port0_pullup & tmpdest0_hi); //new code for pull high
+#if false //original wayback
     port1data = r09_port1_ID;
     port0data = r08_port0_ID;
     // 将port1里面对应于"输入"的都清掉. (此处不是因为下拉电阻, 而是配合tmpdest1里面省掉的传导为0的操作?)
@@ -610,37 +631,27 @@ void UpdateKeypadRegisters()
     }
     port0data |= tmpdest0;
     port1data |= tmpdest1;
+#else // new code
+    unsigned char port0mask = (port0control >> 4) & 0x3; // bit4->DIR00 bit5->DIR01
+    if (port0control & 0x40) {
+        // bit6->DIR02,DIR03
+        port0mask |= 0x0C; // 00001100
+    }
+    if (port0control & 0x80u) {
+        // bit7->DIR04,05,06,07
+        port0mask |= 0xF0u; // 11110000
+    }
+    // Output bits reflect output latches directly; input bits reflect pull-up/pull-down + matrix
+    // For Port 1 bits in external CPU interface mode (not in port1_gpio_mask), keep r09_port1_ID (input latch) untouched
+    port0data = (w08_port0_OL & port0mask) | (tmpdest0 & ~port0mask);
+    unsigned char port1_data_raw = (w09_port1_OL & port1control) | (tmpdest1 & ~port1control);
+    port1data = (port1_data_raw & port1_gpio_mask) | (r09_port1_ID & ~port1_gpio_mask);
+#endif
+
     if (r09_port1_ID != port1data || r08_port0_ID != port0data) {
         qDebug("old [0015]:%02x [0009]:%02x [0008]:%02x", w15_port1_DIR107, r09_port1_ID, r08_port0_ID);
         qDebug("new [0015]:%02x [0009]:%02x [0008]:%02x", w15_port1_DIR107, port1data, port0data);
     }
-
-  if(!use_pull_high_emulation){ //no longer needed, but kept for compare
-    // this is tmp fix for nc2000 hotkey wakeup
-    // todo: better fix, probably need to handle below:
-    //       when port0[3:0] defined as input, it got "on" function and is pulled high. (it's controled by P0PU)
-    if(nc2000mode||nc1020mode) {
-        if(port1control==0xff&&port0control==0xc0 &&w09_port1_OL==0x00){
-            bool hot_key_pressed=false;
-            // note: port0control==0xc0 ----->rw0f_b4_DIR00 ==0x00 && rw0f_b5_DIR01 ==0x00
-            for(int y=0;y<8;y++){ 
-                if(keypadmatrix[y][1]){  // if any of this row is pressed, the pull high value get cleared
-                    hot_key_pressed=true; 
-                }
-            }
-            if(hot_key_pressed){
-                port0data |=0x03;
-                port0data&=~0x02;
-            }
-        }
-    }
-    if(nc1020mode){ //this is a similiar hack since pull high is not implemented correctly yet
-        //seems like only 1020tw uses this
-        if(port1control==0x00&&port0control==0x00){
-            port0data|= 0x03;
-        }
-    }
-  }
 
     r09_port1_ID = port1data;
     r08_port0_ID = port0data;
@@ -686,7 +697,7 @@ void __iocallconv Write08Port0( BYTE write, BYTE value )
 {
     //qDebug("ggv wanna write keypad port0, [%04x] (%02x) -> %02x", write, mem[write], value);
     w08_port0_OL = value; // set output latches first
-
+#if false  //original wayback no longer needed, covered inside UpdateKeypadRegisters()
     BYTE passmask = 0, passdata = 0;
     // distribute to input data
     if (rw0f_b4_DIR00) {
@@ -706,6 +717,7 @@ void __iocallconv Write08Port0( BYTE write, BYTE value )
         passdata |= value & 0xF0;
     }
     r08_port0_ID = (r08_port0_ID & ~passmask) | passdata;
+#endif
     UpdateKeypadRegisters();
     (void)write;
 }
@@ -714,6 +726,7 @@ void __iocallconv Write09Port1( BYTE write, BYTE value )
 {
     //qDebug("ggv wanna write keypad port1, [%04x] (%02x) -> %02x", write, mem[write], value);
     w09_port1_OL = value; // latches
+#if false  //original wayback no longer needed, covered inside UpdateKeypadRegisters()
     // TODO: apply these pass-though algorithm after PTYPE changed in Write04General control?
     if (w04_b46_PTYPE == 0 || w04_b46_PTYPE == 5) {
         BYTE passmask = 0, passdata = 0;
@@ -726,6 +739,7 @@ void __iocallconv Write09Port1( BYTE write, BYTE value )
 
         r09_port1_ID = (r09_port1_ID & ~passmask) | passdata;
         }
+#endif
     // Reset by OBE change from 1 to 0
     zpioregs[io01_int_status] &= ~0x40; // b6: OBF
 
@@ -739,6 +753,9 @@ void __iocallconv Write0BPort3LCDStartAddr( BYTE write, BYTE value )
 {
     // 控制LCD地址有效位数
     unsigned short b6b5 = (value & 0x60) >> 5;
+    if(debug_level>=1){
+        printf("LCDX0 LCDX1 set to %02x\n", b6b5);
+    }
     cpf=(value>>2)&7;
     lcden=(value>>1)&1;
     if(debug_level>=2) printf("Write0BPort3LCDStartAddr %02x b6b5=%02x cpf=%02x lcden=%02x\n",value,b6b5,cpf,lcden);
@@ -749,9 +766,13 @@ void __iocallconv Write0BPort3LCDStartAddr( BYTE write, BYTE value )
     // LCD   0   0   0   0   0   L10 L9 L8 L7 L6 L5 L4     for LCDX1=1  LCDX0=1 07FF
     lcdbuffaddrmask = 0x3FFF >> b6b5;
     qDebug("ggv wanna change lcdbuf address to 0x%04x in io0B", lcdbuffaddr & lcdbuffaddrmask);
-    // P30 should always input?
-    // TODO: output latch
-    zpioregs[io0B_port3_data] = (value & 0xFE) | (zpioregs[io0B_port3_data] & 1);
+    if (pc1000mode||nc1020mode||nc2000mode){
+        // SPDC1016 (PC1000) & SPDC1024 (NC1020/NC2000): reading $0B bit 0 is P30/ONOFF_i input
+        zpioregs[io0B_port3_data] = (value & 0xFE) | (zpioregs[io0B_port3_data] & 1);
+    } else if (nc3000mode) {
+        // SPDC1064 moved Port 3 to $0E; $0B is pure I/O LCD control (bit 0 = LCDIR1)
+        zpioregs[io0B_port3_data] = value;
+    } else assert(false);
     (void)write;
     }
 
@@ -763,6 +784,7 @@ void __iocallconv Write15Dir1( BYTE write, BYTE value )
     (void)write;
     }
 
+/*
 void __iocallconv Write19CkvSelect( BYTE write, BYTE value )
 {
     // 19不读取?!
@@ -771,7 +793,9 @@ void __iocallconv Write19CkvSelect( BYTE write, BYTE value )
     hotlinkios->w19_b5_P45T = (value & 0x20) != 0;
     (void)write;
         }
+*/
 
+/*
 void __iocallconv Write07PortConfig( BYTE write, BYTE value )
 {
     zpioregs[io07_port_config] = value;
@@ -784,19 +808,22 @@ void __iocallconv Write07PortConfig( BYTE write, BYTE value )
 
     (void)write;
         }
+*/
 
 void __iocallconv Write18Port4( BYTE write, BYTE value )
 {
     zpioregs[io18_port4_data] = value;
+/*
     hotlinkios->w18_b6_P46OL = (value & 0x40) != 0;
     hotlinkios->w18_b5_P45OL = (value & 0x20) != 0;
 
     if (hotlinkios->w19_b6_P46T == 0 && hotlinkios->w19_b5_P45T == 0) {
         qDebug("W CLK%c: O%dI%d, DATA%c: O%dI%d", hotlinkios->w07_b5_DIR45?'O':'I', hotlinkios->w18_b5_P45OL,hotlinkios->r18_b5_P45ID,  hotlinkios->w07_b6_DIR46?'O':'I',  hotlinkios->w18_b6_P46OL,hotlinkios->r18_b6_P46ID);
     }
+*/
 
-    int a=value &0x80;
-    if (a==0) a=-1;
+    int a = value >> 7;
+    if (a == 0) a = -1;
     void beeper_on_io_write(int);
     beeper_on_io_write(a);
 
@@ -805,6 +832,9 @@ void __iocallconv Write18Port4( BYTE write, BYTE value )
 
 BYTE __iocallconv Read18Port4( BYTE )
 {
+#if false
+    // hotlink logic from wayback/NekoDriverIO (unused here; mutates zpioregs[0x18] bits 5/6
+    // using hotlinkios which is outside nc2k_states and can corrupt NAND CLE/CEB after load-state)
     // Data
     if (hotlinkios->w19_b6_P46T == 0) {
         if (hotlinkios->w07_b6_DIR46) {
@@ -823,13 +853,18 @@ BYTE __iocallconv Read18Port4( BYTE )
         //qDebug("CLK%c:%d, DATA%c:%d", hotlinkios->w07_b5_DIR45?'O':'I', (zpioregs[io18_port4_data] & 0x20) != 0,  hotlinkios->w07_b6_DIR46?'O':'I', (zpioregs[io18_port4_data] & 0x40) != 0);
         qDebug("CLK%c: O%dI%d, DATA%c: O%dI%d", hotlinkios->w07_b5_DIR45?'O':'I', hotlinkios->w18_b5_P45OL,hotlinkios->r18_b5_P45ID,  hotlinkios->w07_b6_DIR46?'O':'I',  hotlinkios->w18_b6_P46OL,hotlinkios->r18_b6_P46ID);
     }
-    if(nc1020mode||nc2000mode||nc3000mode){
-        //nc3000c-lee has it but seems like no need?
-        return zpioregs[io18_port4_data]|0x20;
+#endif
+    if(nc2000mode){
+        //this is R/B of nand on nc2000, without it the UI is very slow
+        return nand_is_ready() ? (zpioregs[io18_port4_data] | 0x20) : (zpioregs[io18_port4_data] & ~0x20);
+    }
+    if(nc3000mode){
+        return nand_is_ready() ? (zpioregs[io18_port4_data] | 0x01) : (zpioregs[io18_port4_data] & ~0x01);
     }
     return zpioregs[io18_port4_data];
 }
 
+/*
 BYTE __iocallconv Read01IntStatus( BYTE )
 {
     BYTE r = zpioregs[io01_int_status];
@@ -844,10 +879,12 @@ void __iocallconv Write01IntEnable( BYTE write, BYTE value )
     w01_int_enable = value;
     (void)write;
 }
+*/
 
 // TODO: combine back in read04, or need update every time w04_bxx_YYY value changed
 void __iocallconv Write04GeneralCtrl(BYTE write, BYTE value)
 {
+    BYTE old_ptype = w04_b46_PTYPE;
     w04_b46_PTYPE = value >> 4 & 7;
     if (w04_b46_PTYPE) {
         qDebug("PTYPE:%d", w04_b46_PTYPE);
@@ -856,9 +893,14 @@ void __iocallconv Write04GeneralCtrl(BYTE write, BYTE value)
     w04_b03_TBC = value & 0xF;
     //printf("write 04 %02x\n",value);
     zpioregs[io04_general_ctrl] = value;
+    if (w04_b46_PTYPE != old_ptype) {
+        UpdateKeypadRegisters();
+    }
     (void)write;
 }
 
+
+#if false
 HotlinkBundle* hotlinkios = nullptr;
 
 // For P45,P45
@@ -869,6 +911,7 @@ void CreateHotlinkMapping()
     hotlinkios = (HotlinkBundle*)malloc(sizeof(HotlinkBundle));
     memset(hotlinkios, 0, sizeof(HotlinkBundle));
 }
+#endif
 
 
 
@@ -912,7 +955,13 @@ bool KeepTimer01( unsigned int cpuTick )
     if (timer0run) {
         timer0ticks += cpuTick;
         qDebug("timer0ticks: %d", timer0ticks);
-        int mul0 = 1 + (w0c_b67_TMODESL == 1?w0c_b45_TM0S:w0c_b345_TMS);
+        int mul0 = 1 + (w0c_b67_TMODESL == 1 ? w0c_b45_TM0S * 2 : w0c_b345_TMS);
+        if (false){ 
+            // original wayback factor: 1,2,3,4, looks like it's a similar mistake as timer1
+            // manually says 1 2 4 6 , datasheet says 1 3 5 7.
+            // use 1 3 5 7 here
+            int mul0 = 1 + (w0c_b67_TMODESL == 1?w0c_b45_TM0S:w0c_b345_TMS);
+        }
         int inc0, inc1;
         inc0 = timer0ticks >> mul0;
         if (inc0) {
@@ -931,7 +980,19 @@ bool KeepTimer01( unsigned int cpuTick )
                     needirq = true;
                 }
             }
-            zpioregs[io02_timer0_val] = w0c_b67_TMODESL==1?newt:newt + zpioregs[io03_timer1_val]; // as reload value
+            if (overflow && w0c_b67_TMODESL == 0) {
+                int reload = zpioregs[io03_timer1_val];
+                zpioregs[io02_timer0_val] = reload + (newt - 256) % (256 - reload); // as reload value
+            } else {
+                zpioregs[io02_timer0_val] = newt;
+            }
+            if(false){
+                //original wayback:
+                // issue1: zpioregs[io02_timer0_val] = newt + zpioregs[io03_timer1_val], if zpioregs[io03_timer1_val] is not zero, 
+                //   this add will continuously increase timer0 even if cpuTick is 0
+                // issue2: if cpuTick is large overflow might happen multiple times, but the code only add it 1 time
+                zpioregs[io02_timer0_val] = w0c_b67_TMODESL==1?newt:newt + zpioregs[io03_timer1_val]; // as reload value
+            }
         }
         // 16bit
         if (w0c_b67_TMODESL == 2) {
@@ -993,4 +1054,124 @@ bool KeepTimer01( unsigned int cpuTick )
         }
     }
     return needirq;
+}
+
+// Stateless Timer 0/1 step over (last_p_cycles, p_cycles] (AI re-written of KeepTimer01).
+// Compatible with Read04..07 ($04-$07 start/stop) and Write0C (w0c_* bitfields);
+// equivalent to KeepTimer01 except:
+// 1. Stateless: uses (last_p_cycles, p_cycles] instead of timer0ticks/timer1ticks,
+//    avoiding stale remainder ticks when switching $0C prescaler/mode while running.
+// 2. Uses uint64_t for counter math to avoid 16-bit overflow on very large increments.
+bool KeepTimer01_new(uint64_t last_p_cycles, uint64_t p_cycles)
+{
+    if (p_cycles <= last_p_cycles || (!timer0run && !timer1run_tmie)) {
+        return false;
+    }
+
+    uint8_t &t0 = zpioregs[io02_timer0_val]; // $02 R/W
+    uint8_t &t1 = zpioregs[io03_timer1_val]; // $03 R/W
+    bool needirq = false;
+
+    // Timer 0 runs in all 4 modes when timer0run ($05 start / $04 stop) is set.
+    if (timer0run) {
+        // Mode 1: $0C b5..b4 (TM0S) => P/2, P/8, P/32, P/128 (shift = 1, 3, 5, 7)
+        // Mode 0/2/3: $0C b5..b3 (TMS) => P/2 .. P/256 (shift = 1..8)
+        int mul0 = 1 + (w0c_b67_TMODESL == 1 ? w0c_b45_TM0S * 2 : w0c_b345_TMS);
+        uint64_t inc0 = (p_cycles >> mul0) - (last_p_cycles >> mul0);
+
+        if (inc0 > 0) {
+            uint64_t newt = (uint64_t)t0 + inc0;
+            bool ovf0 = newt >= 256;
+
+            if (w0c_b67_TMODESL == 0) {
+                // Mode 0: Timer 0 8-bit auto-reload from $03 (t1); $06/$07 (timer1run_tmie) gates TM0I ($01 b4)
+                if (ovf0) {
+                    uint32_t reload = t1;
+                    t0 = (uint8_t)(reload + (newt - 256) % (256 - reload));
+                    if (timer1run_tmie) {
+                        _ADD_TM0I_BIT();
+                        needirq = true;
+                    }
+                } else {
+                    t0 = (uint8_t)newt;
+                }
+            } else if (w0c_b67_TMODESL == 1) {
+                // Mode 1: Timer 0 independent 8-bit non-reload; overflow always sets TM0I ($01 b4)
+                t0 = (uint8_t)newt;
+                if (ovf0) {
+                    _ADD_TM0I_BIT();
+                    needirq = true;
+                }
+            } else if (w0c_b67_TMODESL == 2) {
+                // Mode 2: 16-bit non-reload (t0=lo, t1=hi); only hi-byte overflow sets TM1I ($01 b5), no TM0I
+                t0 = (uint8_t)newt;
+                if (ovf0) {
+                    uint64_t newt1 = (uint64_t)t1 + (newt >> 8);
+                    t1 = (uint8_t)newt1;
+                    if (newt1 >= 256) {
+                        _ADD_TM1I_BIT();
+                        needirq = true;
+                    }
+                }
+            } else if (w0c_b67_TMODESL == 3) {
+                // Mode 3: 8-bit Timer 0 sets TM0I ($01 b4) and cascades overflow ticks into Timer 1 if timer1run_tmie
+                t0 = (uint8_t)newt;
+                if (ovf0) {
+                    _ADD_TM0I_BIT();
+                    needirq = true;
+                    if (timer1run_tmie) {
+                        uint64_t newt1 = (uint64_t)t1 + (newt >> 8);
+                        t1 = (uint8_t)newt1;
+                        if (newt1 >= 256) {
+                            _ADD_TM1I_BIT();
+                            needirq = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Mode 1 only: Timer 1 runs on its own clock (TM1S) independently of timer0run ($07 start / $06 stop).
+    // (Other modes are already handled inside the Timer 0 block above:
+    //  Mode 0: $03 is Timer 0's reload value & timer1run_tmie is TMIE;
+    //  Mode 2: $03 is high byte of 16-bit Timer 0+1;
+    //  Mode 3: $03 is cascaded from Timer 0 overflow.)
+    if (w0c_b67_TMODESL == 1 && timer1run_tmie) {
+        // $0C b3..b2 (TM1S) => P/4, P/16, P/64, P/256 (shift = 2, 4, 6, 8)
+        int mul1 = (w0c_b23_TM1S + 1) * 2;
+        uint64_t inc1 = (p_cycles >> mul1) - (last_p_cycles >> mul1);
+
+        if (inc1 > 0) {
+            uint64_t newt1 = (uint64_t)t1 + inc1;
+            t1 = (uint8_t)newt1;
+            if (newt1 >= 256) {
+                _ADD_TM1I_BIT();
+                needirq = true;
+            }
+        }
+    }
+
+    return needirq;
+}
+
+BYTE __iocallconv Read0CGeneralStatus( BYTE read ) {  //added
+    unsigned char old_value = nc2k_states.r0c_general_status;
+
+    nc2k_states.r0c_general_status &= 0xFE; // clear FP bit before returning
+    if (nc2k_states.inner_interrupt_control & 0x10) old_value |= 0x04;  //NMIOFF, no code really use it
+    return old_value;
+}
+
+void __iocallconv Write0FZPBankPort0Dir( BYTE write, BYTE value )
+{
+    ram_io[write] = value;
+	super_switch();
+
+    //wayback
+    rw0f_b4_DIR00 = (value & 0x10) != 0;
+    rw0f_b5_DIR01 = (value & 0x20) != 0;
+    rw0f_b6_DIR023 = (value & 0x40) != 0;
+    rw0f_b7_DIR047 = (value & 0x80) != 0;
+    UpdateKeypadRegisters();
 }

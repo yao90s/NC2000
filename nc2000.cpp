@@ -4,36 +4,35 @@
 #include "state.h"
 #include "cpu.h"
 #include "mem.h"
-#include "io.h"
 #include "rom.h"
 #include "nor.h"
 #include "nand.h"
-#include <SDL2/SDL.h>
-#include <SDL_timer.h>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
 #include "sound.h"
+#include "dsp_new/dsp_cmd.h"
 #include "compare/c6502.h"
 #include "console.h"
 #include "iv_uart.h"
 #include "cmd.h"
 #include "key_new.h"
+#include <algorithm>
+#include "cpu_loop.h"
 #include "dsp061_bridge.h"
+#include "rtc.h"
+
 extern WqxRom nc2k_rom;
 
 nc2k_states_t nc2k_states;
-
-/* RunTimeSlice()'s time-base carry accumulator (see RunTimeSlice). */
-static int64_t cycle_carry = 0;
 
 void save_state(string file_name){
 	if(file_name.empty()) file_name=nc2k_rom.statesPath;
 	else file_name+=".state";
 	FILE* file = fopen(file_name.c_str(), "wb");
 	if (file == NULL) {
-		printf("states file %s open failed, skip saving!\n", nc2k_rom.statesPath.c_str());
+		printf("states file %s open failed, skip saving!\n", file_name.c_str());
 		return;
 	}
 	fwrite(&nc2k_states.SAVE_STATE_BEGIN, 1, &nc2k_states.SAVE_STATE_END-&nc2k_states.SAVE_STATE_BEGIN, file);
@@ -70,20 +69,16 @@ void load_state(){
 		printf("using current cycles as target_cycles!\n");
 		nc2k_states.target_cycles = nc2k_states.cycles;
 	}
+	if (ret < (uint8_t*)&nc2k_states.cpu_extra.effective_i - &nc2k_states.SAVE_STATE_BEGIN + 1) {
+		nc2k_states.cpu_extra.effective_i = cpu->I();
+	}
 }
 
 void LoadNC2k(){
-	nc2k_states.init(); //fix re-run issue on emscripten version
-	clear_cmds();
-	clear_nand_status();
-	clear_iv();
-
-	init_keyitems();
-
-	init_io(); //for old io implemet only
+	nc2k_states.zero_init();
+	dsp_set_dual_mode(nc2000mode);
 	
-	void CreateHotlinkMapping();
-	CreateHotlinkMapping();
+	init_keyitems();
 
 	init_nor();
 	if(pc1000mode||nc1020mode) {
@@ -96,33 +91,17 @@ void LoadNC2k(){
 
 	init_mem();
 
-	if(nc1020mode){
-		ram_io[0x0b]=0x01;
-	}
-
 	//reset_cpu_states();
-	initalize_illegal_op_tables();
 	init_cpu_new();
 
-	if(nc2000mode||nc3000mode){
-		//nc3000c-lee has it but seems like no need?
-		//ram_io[0x18]=0x20;
-	}
-
-	if(nc3000mode){
-		/* start the SPCE061A speech coprocessor before the main firmware runs:
-		 * the NC3000 BIOS talks to it during boot (0xBB handshake etc.) */
-		nc3_dsp_boot();
-	}
+	nc2k_cold_reset();
 
 	if(enable_load_state){
 		load_state();
 		if(nc2000mode||nc3000mode){
-			void sync_time_2000();
 			if(enable_auto_time_sync) sync_time_2000();
 		}
 		if(nc1020mode){
-			void sync_time_1020();
 			if(enable_auto_time_sync) sync_time_1020();
 		}
 	}
@@ -132,8 +111,7 @@ void LoadNC2k(){
 	if(enable_load_state&&reset_after_load_state){
 		void set_warm_reset_flag();
 		set_warm_reset_flag();
-		void warm_reset();
-		warm_reset();
+		nc2k_warm_reset();
 	}
 }
 
@@ -148,56 +126,67 @@ void SaveNC2kIfNeed(){
 
 static unsigned short &lcdbuffaddr = nc2k_states.lcdbuffaddr;
 static unsigned short &lcdbuffaddrmask = nc2k_states.lcdbuffaddrmask;
-bool is_grey_mode(){
-	if(console_on) return false;
-
-	unsigned short lcd_addr = lcdbuffaddr&lcdbuffaddrmask;
-	//printf("lcdaddr=%x\n",lcd_addr);
-	//fflush(stdout);
-	if(nc2000mode||nc3000mode||nc1020mode)
-		return lcd_addr==0x1380;
-	return false;
+int get_lcd_segment_size(){
+	uint8_t lcd_seg_conf = nc2k_states.ram_io[0x0d]>>3;
+	if(lcd_seg_conf ==0x00) return 512;
+	else return lcd_seg_conf*16;
 }
-bool CopyLcdBuffer(uint8_t* buffer){
-    unsigned short lcd_addr = lcdbuffaddr&lcdbuffaddrmask;
-	if (lcd_addr == 0) return false;
 
-	if (getenv("NC3_DBG") && (nc2000mode||nc3000mode) && !is_grey_mode()) {
+int get_lcd_end_addr(){
+	uint8_t lcdx = (nc2k_states.ram_io[0x0b] & 0x60) >> 5;
+	uint32_t mask= (2<< (3-lcdx)) -1;
+	uint32_t lcd_end= (mask<<10)|0x3ff;
+	assert(lcd_end <= 0x3fff);
+	//printf("lcdx=%d, mask=%x, lcd_end=%x\n", lcdx, mask, lcd_end);
+	return lcd_end;
+}
+
+bool CopyLcdBuffer(uint8_t* buffer){
+	//int lcd_addr = lcdbuffaddr&lcdbuffaddrmask;
+
+	int lcd_segment_size = get_lcd_segment_size();
+	if (lcd_segment_size != 160 && lcd_segment_size != 320) {
+		RATE_LIMIT_LOG(3000,5,"lcd driver not properly initialized, lcd_segment_size=%d", lcd_segment_size);
+		return false;
+	}
+	int buffer_size=0;
+	if(lcd_segment_size ==160){
+		buffer_size = 160 * (SCREEN_HEIGHT/8);
+	}else{
+		buffer_size = 320 * (SCREEN_HEIGHT/8);
+	}
+
+	int lcd_start = lcdbuffaddr&lcdbuffaddrmask;
+
+	if (lcd_start <=0x300) {
+		lcd_start = 0x300;
+	}
+
+	int lcd_end_open = get_lcd_end_addr()+1;
+
+	if(lcd_start <= lcd_end_open - buffer_size){
+		lcd_start = lcd_end_open - buffer_size;
+	}
+
+	int real_len = lcd_end_open - lcd_start;
+	if (real_len < buffer_size) {
+		memset(buffer, 0, buffer_size - real_len);
+	}
+	memcpy(buffer + buffer_size - real_len, ram_buff + lcd_start, real_len);
+	if (getenv("NC3_DBG") && (nc2000mode||nc3000mode) && lcd_segment_size == SCREEN_WIDTH) {
 		static uint64_t last = 0;
 		uint64_t s = nc2k_states.cycles / (uint64_t)CYCLES_SECOND;
 		if (s != last) {
 			last = s;
 			int nz = 0; for (int i = 0; i < 1600; i++) if (ram_buff[0x19c0 + i]) nz++;
-			int nz2 = 0; for (int i = 0; i < 1600; i++) if (ram_buff[lcd_addr + i]) nz2++;
+			int nz2 = 0; for (int i = 0; i < 1600; i++) if (buffer[i]) nz2++;
 			printf("[lcd] t=%llus addr=%04X nz@19c0=%d nz@addr=%d lcden=%d lcdon=%d\n",
-			       (unsigned long long)s, (unsigned)lcd_addr, nz, nz2,
+			       (unsigned long long)s, (unsigned)lcd_start, nz, nz2,
 			       (int)nc2k_states.lcden, (int)nc2k_states.lcdon);
 			fflush(stdout);
 		}
 	}
-
-	if(nc1020mode){
-		if(!is_grey_mode()){
-			memcpy(buffer, ram_buff + lcd_addr, 1600 );
-		}else{
-			memcpy(buffer, ram_buff + lcd_addr, 1600 *2);
-		}
-		return true;;
-	}
-	else if(nc2000mode||nc3000mode){
-		if(!is_grey_mode()){
-			//TODO: cannot use lcd_addr, it has some offset
-			//// 应该是lcdaddr io哪里没有模拟好。 如果lcd end addr不是(1fff,0fff,...)可能应该忽略lcd_addr的设置
-			memcpy(buffer, ram_buff + 0x19c0, 1600 );
-		}else{
-			memcpy(buffer, ram_buff + lcd_addr, 1600 *2);
-		}
-		return true;
-	}else{
-		memcpy(buffer, ram_buff + lcd_addr, 1600);
-		return true;
-	}
-	assert(false);
+	return true;
 }
 
 void RunTimeSlice(uint32_t time_slice) {
@@ -211,28 +200,11 @@ void RunTimeSlice(uint32_t time_slice) {
 		new_cycles= new_cycles * fast_forward_limit;
 	}
 
-	/*
-	 * Main-CPU time-base compensation (ported from the old NC3000 tree,
-	 * docs/NC3000模拟器_改造计划.md §14):
-	 * cpu_run3() executes in cpu_batch (= 64 cycles) batches, so a
-	 * RunTimeSlice(1) that wants 10240 cycles overshoots by ~25 cycles on
-	 * average (measured: one slice = 10265 cycles = 0.24% fast, so the clock
-	 * drifts over a long run).  Subtract the previous slice's overshoot from
-	 * this slice; the long-term rate is then exactly CYCLES_MS.
-	 */
-	if (cycle_carry > 0) {
-		uint64_t sub = (cycle_carry > (int64_t)new_cycles) ? new_cycles : (uint64_t)cycle_carry;
-		new_cycles -= (uint32_t)sub;
-	} else if (cycle_carry < 0) {
-		new_cycles += (uint32_t)(-cycle_carry);
-	}
-	if (new_cycles == 0) new_cycles = 1;      /* always run a little, so no dead loop */
+	const uint64_t cycles_at_entry = nc2k_states.cycles;
+	uint64_t next_audio_pump = cycles_at_entry + CYCLES_MS;
+	nc2k_states.target_cycles += new_cycles;
 
-	u64_t target_cycles = nc2k_states.cycles + new_cycles;
-	u64_t cycles_at_entry = nc2k_states.cycles;
-	u64_t next_audio_pump = cycles_at_entry + CYCLES_MS;
-
-	while (nc2k_states.cycles < target_cycles && !reload_pending) {
+	while (nc2k_states.cycles < nc2k_states.target_cycles && !reload_pending) {
 		if(cpu_loop_version == CPU_RUN1){
 			cpu_run();
 		}else if (cpu_loop_version == CPU_RUN2){
@@ -242,26 +214,14 @@ void RunTimeSlice(uint32_t time_slice) {
 		}else{
 			assert(false);
 		}
-		// Beeper edges are timestamped at the I/O write. Batch the host
-		// queue transfers, even when a caller requests a long slice.
 		if (!nc3000mode || nc2k_states.cycles >= next_audio_pump ||
-		    nc2k_states.cycles >= target_cycles) {
+		    nc2k_states.cycles >= nc2k_states.target_cycles) {
 			post_cpu_run_sound_handling();
 			next_audio_pump = nc2k_states.cycles + CYCLES_MS;
 		}
 	}
-
-	cycle_carry = (int64_t)(nc2k_states.cycles - cycles_at_entry) - (int64_t)new_cycles;
-
-	if(nc3000mode){
-		/* Keep the 061 in step with the main CPU: its crystal is a fixed
-		 * 49.152 MHz, so it needs 49152000/CYCLES_SECOND instructions per main
-		 * cycle (9.65 MHz -> 5.092...).  Extra time is handed to it from inside
-		 * the UART polling (nc3_dsp_rx_ready), so a slow 061 never deadlocks the
-		 * firmware. */
-		u64_t ran = nc2k_states.cycles - cycles_at_entry;
-		nc3_dsp_run(nc3_dsp_insns_for(ran));
-	}
+	if (nc3000mode && nc2k_states.cycles > cycles_at_entry)
+		nc3_dsp_run(nc3_dsp_insns_for(nc2k_states.cycles - cycles_at_entry));
 }
 
 void save_flash(string file){
@@ -271,15 +231,29 @@ void save_flash(string file){
 	printf("flash saved to file!!\n");
 }
 
-void nc2k_warm_reset(){
-
+void nc2k_reset_comm(){
 	uint8_t* ioReg=nc2k_states.ram_io;
 
+	//value confirmed to be reset according to 1016 datasheet
+	// (assume RESCPUB is warm reset and PRESZP (RESB) is cold reset)
+	ioReg[0x00] = 0;                          // B0-B7 (bank switch)
+	nc2k_states.inner_interrupt_control &= ~0x10; // $01 b4 NMIOFF
+	ioReg[0x05] &= 0x1f;                      // CKS2-0 -> 000 (OSC/8)
+	ioReg[0x0a] &= 0x70;                      // ROA (b7) and BBS0-3 (b0-3)
+	ioReg[0x0d] &= 0xf8;                      // SAVE (b2) and VSL0-1 (b0-1)
+	ioReg[0x0f] &= 0xf8;                      // ZB0-2 (b0-2)
+
+#if false //below is according to spdc1024 datasheet, which doesn't work well
+	//according to datasheet, warm reset will set both 0x2 and 0x3 to zero
+	// but it will make on/off key trigger cold reset
+	// so either on/off key doesn't really count as the "warm reset" on datasheet,
+	// or datasheet is not same version as the hardware
+	//so for simplicity we only set clk to default, ignoring other registers
+	// it seems to be working well
 	const int simple_warm_reset=true;
   if(simple_warm_reset){
-	ioReg[0x05] &=0x1f;  //reset cks
-	nc2k_states.speed_scaledown=1;
-  } else {
+	ram_io[0x05] &= 0x1f;
+  } /*else {
     //0x00
     ioReg[0x00]=0;
 
@@ -322,7 +296,7 @@ void nc2k_warm_reset(){
     ioReg[0x14]=0;
 
     //0x19
-    ioReg[0x19]=0xef;
+    ioReg[0x19]=0xef; // should be &= ?
 
     //0x1a
     ioReg[0x1a]=0;
@@ -335,20 +309,23 @@ void nc2k_warm_reset(){
 
     //0x1e
     ioReg[0x1e]=0;
-  }
+  }*/
+#endif
+}
 
+void nc2k_warm_reset(){
+    nc2k_reset_comm();
     super_switch();
+    cpu->reset();//must be called after super_switch is done
 }
 
 void nc2k_cold_reset(){
     clear_cmds();
-    clear_nand_status();
-    clear_iv();//if this is put into warm_reset, alarm wakeup will not work correcly
 
-    nc2k_warm_reset();
-
-    //memset(ram_io,0,sizeof(nc2k_states.ram_io));
-    //memset(ext_reg, 0, sizeof(nc2k_states.ext_reg));
     nc2k_states.reset();
+    dsp_hw_reset();
+    if (nc3000mode) nc3_dsp_boot();
+    nc2k_reset_comm();
     super_switch();
+    cpu->reset();//must be called after super_switch is done
 }

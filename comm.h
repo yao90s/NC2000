@@ -16,6 +16,7 @@
 #include <deque>
 #include <vector>
 #include <mutex>
+#include <SDL.h>
 using std::string;
 using std::deque;
 using std::fstream;
@@ -36,8 +37,6 @@ typedef short i16_t;
 common types
 ===================
 */
-typedef uint8_t (IO_API *io_read_func_t)(uint8_t);
-typedef void (IO_API *io_write_func_t)(uint8_t, uint8_t);
 struct WqxRom {
     std::string romPath;
     std::string norFlashPath;
@@ -65,16 +64,16 @@ enum CpuVersion {
     CPU_EMUX = 2,
 };
 
-enum CpuLoopVersion {
-    CPU_RUN1 = 1, // cpu_run,    only IO_V1
-    CPU_RUN2 = 2, // cpu_run2,   both IO_V1 and IO_V2
-    CPU_RUN3 = 3, // cpu_run3,   only IO_V2
+enum IrqMode {
+    IRQ_NONE = 0,
+    IRQ_NOW_OR_LATCHED = 1,
+    IRQ_LINE = 2,
 };
 
-enum IoVersion {
-    IO_V1 = 1,
-    IO_V2 = 2,
-    IO_EMUX = 3
+enum CpuLoopVersion {
+    CPU_RUN1 = 1, // cpu_run
+    CPU_RUN2 = 2, // cpu_run2
+    CPU_RUN3 = 3, // cpu_run3
 };
 
 /*
@@ -91,9 +90,6 @@ extern bool nc1020tw_mode;
 
 extern CpuVersion cpu_version;
 extern CpuLoopVersion cpu_loop_version;
-extern IoVersion io_version;
-
-const bool use_legacy_key_io = false;
 
 extern NorFormat nor_read_format;
 extern NorFormat nor_write_format;
@@ -122,10 +118,10 @@ extern u64_t tick;
 
 extern bool enable_dyn_debug;
 extern int enable_dyn_debug_next_n;
+extern int enable_dyn_debug_next_n_default;
 extern bool enable_quit_after_debug_next_n;
 
 extern bool enable_debug_nand;
-extern bool enable_debug_switch;
 extern bool enable_debug_pc;
 extern bool enable_oops;
 extern bool enable_inject;
@@ -134,7 +130,6 @@ extern bool wanna_inject;
 extern bool injected;
 
 
-const bool enabled_dsp=true;
 const bool enable_beeper=true;
 
 extern double beeper_volume;
@@ -167,7 +162,6 @@ emulation parameter
 extern uint32_t SLICE_INTERVAL;
 extern uint32_t power_save_interval;
 extern uint32_t cpu_batch;
-extern uint32_t mi_clear_delay_value;
 extern bool enable_keepon;
 extern bool enable_auto_time_sync;
 
@@ -235,16 +229,8 @@ extern double oc_factor;
 
 //extern uint32_t static_multipler;
 extern uint32_t CYCLES_SECOND;
-extern uint32_t UNKNOWN_TIMER_FREQ;
-extern uint32_t TIMER0_FREQ;
-extern uint32_t TIMER1_FREQ;
-extern uint32_t TIMEBASE_FREQ;
-extern uint32_t CYCLES_UNKNOWN_TIMER;
-extern uint32_t CYCLES_TIMER0;
-extern uint32_t CYCLES_TIMER1;
-extern uint32_t CYCLES_TIMEBASE;
-extern uint32_t CYCLES_TIMER1_SPEED_UP;
-extern uint32_t CYCLES_NMI;
+extern uint32_t LEGACY_CYCLES_UNKNOWN_TIMER;
+extern uint32_t LEGACY_CYCLES_TIMEBASE;
 extern uint32_t CYCLES_MS;
 
 const uint32_t DSP_AUDIO_HZ = 8000;
@@ -274,17 +260,41 @@ extern bool ctrl_down;
 extern int battery_level;
 extern int battery_level_nc3000;
 extern bool patch_nc1020tw_nor;
+extern bool repair_mode;
 
 extern bool patch_table_experiment;
 
 extern bool reload_pending;
 
 extern bool spin_wait;
+
+//warning: adjust the size will break save compatibility
+const int MAX_NAND_ADDR_SIZE = 4+10;
+const int MAX_NAND_DATA_SIZE = 528+100;
 /*
 ===================
 common functions
 ===================
 */
+
+#define RATE_LIMIT_LOG(interval_ms, first_n, fmt, ...) \
+    do { \
+        static uint64_t last_log_ms = 0; \
+        static uint64_t total_count = 0; \
+        static uint64_t suppressed_count = 0; \
+        uint64_t now = SDL_GetTicks64(); \
+        total_count++; \
+        if (total_count <= first_n || (now - last_log_ms >= (uint64_t)(interval_ms)) ) { \
+            printf(fmt "  #%llu", \
+                   ##__VA_ARGS__, total_count); \
+            if(suppressed_count>0) printf(" (suppressed %llu)\n", suppressed_count); \
+            else printf("\n"); \
+            last_log_ms = now; \
+            suppressed_count = 0; \
+        } else { \
+            suppressed_count++; \
+        } \
+    } while (0)
 
 void ProcessBinaryRev(uint8_t* dest, uint8_t* src, uint32_t size);
 void ProcessBinaryLinear(uint8_t* dest, uint8_t* src, uint32_t size);
@@ -352,3 +362,7 @@ inline bool fileExists(const std::string& name) {
 }
 
 void spin_iterations(int iterations);
+
+inline uint16_t read_u16(uint8_t* addr){
+    return addr[0] | (addr[1] << 8);    
+}

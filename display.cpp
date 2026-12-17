@@ -1,21 +1,15 @@
-#include <SDL2/SDL.h>
 #include "comm.h"
 #include "compare/c6502.h"
 #include "nc2000.h"
 #include "console.h"
 #include "display.h"
 #include "lcdstripe/lcdpainter.h"
+#include "cpu_loop.h"
 
 uint8_t lcd_buf[SCREEN_WIDTH * SCREEN_HEIGHT / 8*2];
 
 unsigned char *lcd_effect_buffer = nullptr; //cannot be preallocated, because size is from options
-static SDL_Texture *lcd_texture = nullptr;
-
-bool init_lcd_texture(SDL_Renderer *renderer) {
-    lcd_texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888,
-        SDL_TEXTUREACCESS_STREAMING, SCREEN_WIDTH * total_size, SCREEN_HEIGHT * total_size);
-    return lcd_texture != nullptr;
-}
+SDL_Texture *lcd_texture = nullptr;
 
 inline void handle_pixel(int u,int v,const unsigned char * color_arr[], int idx){
     //todo: inefficient, change to for each lcd tile use SDL_RenderCopy
@@ -58,11 +52,14 @@ void Render(u64_t tick) {
   unsigned char &lcden = nc2k_states.lcden;
   unsigned char &lcdon = nc2k_states.lcdon;
   bool lcd_on = true;
-  if(nc2000mode||nc1020mode){
+  if(nc2000mode||nc1020mode||nc3000mode||pc1000mode){
     uint8_t* ram_io=nc2k_states.ram_io;
-    if(nc2000mode) lcd_on = (lcden && lcdon);
-    if(nc1020mode) lcd_on = lcdon;
-    if(ram_io[0x05]>>5==7){ //clk off
+    if(nc2000mode) lcd_on = (lcden && lcdon); //pin31 is lcden, nc2000 connects it, nc1020 doesn't connect it
+    else lcd_on = lcdon; // SPDC1064 changed $0B b1 from LCDEN to FMEN
+    if((nc2000mode||nc1020mode||nc3000mode) && (ram_io[0x05] & 0x07) == 0){ // SPDC1024/1064: CPS=000 disables LCD shift clock CP
+      lcd_on=false;
+    }
+    if(is_clk_off()){ //clk off
       lcd_on=false;
     }
   }
@@ -70,12 +67,13 @@ void Render(u64_t tick) {
     draw_console();
   }else if(!lcd_on) {
     memset(lcd_buf, 0, sizeof(lcd_buf));
-  }
-  else if (!CopyLcdBuffer(lcd_buf)) {
-    std::cout << "Failed to copy buffer renderer." << std::endl;
+  }else{
+    CopyLcdBuffer(lcd_buf);
   }
   
   static SDL_Rect source = { 0, 0, SCREEN_WIDTH*total_size, SCREEN_HEIGHT*total_size };
+  unsigned char* bytes = nullptr;
+  int pitch = 0;
   bool do_SDL_refresh = (tick/LCD_OUTER_REFRESH_INTERVAL != last_outer_render_tick/LCD_OUTER_REFRESH_INTERVAL);
 
   if(do_SDL_refresh){
@@ -86,6 +84,8 @@ void Render(u64_t tick) {
     lcdview->paint(renderer, true, lcd_on&&!console_on);
 
     SDL_RenderSetLogicalSize(renderer, (SCREEN_WIDTH +LEFT_GAP +RIGHT_GAP-1) * lcd_scale *total_size+ (LEFT_GAP_EXTRA+RIGHT_GAP_EXTRA)*lcd_scale, SCREEN_HEIGHT * lcd_scale *total_size);
+    //SDL_RenderClear(renderer);
+    SDL_LockTexture(lcd_texture, &source, reinterpret_cast<void**>(&bytes), &pitch);
   }
   
   static const unsigned char colors[4]={245,180,105,0};
@@ -121,7 +121,8 @@ void Render(u64_t tick) {
   unsigned char (*p)[SCREEN_WIDTH*total_size][4] ;
   p = (decltype(p)) lcd_effect_buffer;
 
-  if(!is_grey_mode()){
+  bool is_grey_mode= (get_lcd_segment_size() == SCREEN_WIDTH*2);
+  if(console_on||!is_grey_mode){
     for (int i = 0; i < SCREEN_WIDTH * SCREEN_HEIGHT/8; ++i) {
       for (int j = 0; j < 8; ++j) {
         bool pixel = (lcd_buf[i] & (1 << (7 - j))) != 0;
@@ -160,7 +161,7 @@ void Render(u64_t tick) {
 
       }
     }
-  }else{
+  }else {
     for (int i = 0; i < SCREEN_WIDTH * SCREEN_HEIGHT/8 *2; ++i) {
       for (int j = 0; j < 4; ++j) {
         uint8_t value=(lcd_buf[i]>>(6-j*2)) &0x03;
@@ -193,20 +194,7 @@ void Render(u64_t tick) {
     }
   }
   if(!do_SDL_refresh) return;
-  void *pixels = nullptr;
-  int pitch = 0;
-  if (SDL_LockTexture(lcd_texture, nullptr, &pixels, &pitch) < 0) {
-    return;
-  }
-  const int row_bytes = source.w * 4;
-  auto *dest = static_cast<unsigned char *>(pixels);
-  if (pitch == row_bytes) {
-    memcpy(dest, lcd_effect_buffer, row_bytes * source.h);
-  } else {
-    for (int row = 0; row < source.h; ++row) {
-      memcpy(dest + row * pitch, lcd_effect_buffer + row * row_bytes, row_bytes);
-    }
-  }
+  memcpy(bytes,lcd_effect_buffer,SCREEN_HEIGHT*total_size* SCREEN_WIDTH*total_size * 4);
 
   SDL_UnlockTexture(lcd_texture);
 

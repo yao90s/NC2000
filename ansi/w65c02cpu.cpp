@@ -15,9 +15,9 @@ extern nc2k_states_t nc2k_states;
 
 BOOL      &g_irq             = nc2k_states.g_irq;    // FIXME: NO MORE REVERSE
 BOOL      &g_nmi             = nc2k_states.g_nmi;    // FIXME: NO MORE REVERSE
-BOOL      &g_stp             = nc2k_states.g_stp;
-BOOL      &g_wai             = nc2k_states.g_wai;
-BOOL      &g_wai_saved       = nc2k_states.g_wai_saved;
+//BOOL      &g_stp             = nc2k_states.g_stp;
+//BOOL      &g_wai             = nc2k_states.g_wai;
+//BOOL      &g_wai_saved       = nc2k_states.g_wai_saved;
 // CPU Flags & status
 
 int &mA=nc2k_states.mA;     // Accumulator                 8 bits
@@ -75,8 +75,8 @@ void CpuInitialize()
 
     g_nmi = FALSE; // MERGE
     g_irq = FALSE; // MERGE
-    g_wai = FALSE;
-    g_wai_saved = FALSE;
+    //g_wai = FALSE;
+    //g_wai_saved = FALSE;
 
 
     if(true){
@@ -130,9 +130,9 @@ void xILLEGAL(void)
     //char addr[1024];
     //sprintf(addr,"C65C02::Update() - Illegal opcode (%02x) at PC=$%04x.",mOpcode,mPC);
     //gError->Warning(addr);
-    uint8_t & Peek16Debug(uint16_t addr);
+    uint8_t & Peek16(uint16_t addr);
     if(debug_level>=1 || enable_dyn_debug || enable_dyn_debug_next_n>0) {
-        printf("illegal opcode %02x at pc=$%04x, bs=%02x roabbs=%02x vol=%02x, but not know how to handle\n",mOpcode,mPC-1, Peek16Debug(0), Peek16Debug(0xa), Peek16Debug(0xd));
+        printf("illegal opcode %02x at pc=$%04x, bs=%02x roabbs=%02x vol=%02x, but not know how to handle\n",mOpcode,mPC-1, Peek16(0), Peek16(0xa), Peek16(0xd));
     }
 }
 

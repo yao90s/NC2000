@@ -1,4 +1,3 @@
-#include <SDL2/SDL.h>
 #include "comm.h"
 #include "nc2000.h"
 #include <SDL_events.h>
@@ -8,12 +7,12 @@
 #include <map>
 #include "sound.h"
 #include "misc/udp_server.h"
-#include "key.h"
 #include "key_new.h"
 #include "settings.h"
 #include "display.h"
 #include "console.h"
 #include "lcdstripe/lcdpainter.h"
+#include "rtc.h"
 
 using namespace std;
 
@@ -61,8 +60,10 @@ void init_resource() {
     std::cout << "Failed to create renderer : " << SDL_GetError() << std::endl;
     exit(-1);
   }
-  if (!init_lcd_texture(renderer)) {
-    std::cout << "Failed to create LCD texture : " << SDL_GetError() << std::endl;
+  lcd_texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888,
+    SDL_TEXTUREACCESS_STREAMING, SCREEN_WIDTH * total_size, SCREEN_HEIGHT * total_size);
+  if (!lcd_texture) {
+    std::cout << "Failed to create lcd texture : " << SDL_GetError() << std::endl;
     exit(-1);
   }
 
@@ -71,7 +72,7 @@ void init_resource() {
   
 }
 
-long long get_current_time_milliseconds() {
+long long get_real_time_ms() {
     struct timespec spec;
     if (clock_gettime(CLOCK_REALTIME, &spec) == -1) {
         // Handle error, e.g., print an error message and exit
@@ -175,7 +176,7 @@ void main_loop() {
   u64_t start_tick = SDL_GetTicks64();
   u64_t expected_tick = 0;
 
-  u64_t last_key_pressed_tick = 0;
+  u64_t last_key_pressed_tick = start_tick;
 
 
   u64_t last_time_rtc=0;
@@ -188,7 +189,7 @@ void main_loop() {
     if(sync_on_resume && enable_auto_time_sync)
     {
       last_time_rtc = current_time_rtc;
-      current_time_rtc = get_current_time_milliseconds();
+      current_time_rtc = get_real_time_ms();
       if(last_time_rtc && last_time_rtc > current_time_rtc) {
         if(debug_level>=1) printf("oops, time goes back, last=%llu current=%llu, delta=%llu\n",last_time_rtc,current_time_rtc, current_time_rtc - last_time_rtc);
       }
@@ -196,12 +197,11 @@ void main_loop() {
         if(debug_level>=1) printf("detected time jump last=%llu current=%llu, delta=%llu\n",last_time_rtc,current_time_rtc,current_time_rtc-last_time_rtc);
         //there is timejump in between, likely because of system sleep and recover
         if(nc2000mode||nc3000mode){
-            void sync_time_2000();
             sync_time_2000();
         }
         if(nc1020mode){
-            void sync_time_1020();
-            sync_time_1020();}
+            sync_time_1020();
+        }
       }
     }
 
@@ -220,7 +220,6 @@ void main_loop() {
     if(nc3000mode) autokey_tick(SDL_GetTicks64() - start_tick);
 
     SDL_Event event;
-    map<signed int, bool> mp;
     bool key_pressed= false;
     
     while (SDL_PollEvent(&event)) {
@@ -229,26 +228,20 @@ void main_loop() {
       } else if (event.type == SDL_KEYDOWN || event.type == SDL_KEYUP) {
         key_pressed = true;
         bool key_down = (event.type == SDL_KEYDOWN);
-        //try to consolidate multiple key shoot into one
-        //not sure if necessary. But it's helpful for debug
-        mp[event.key.keysym.sym]= key_down;
-        for(auto it=mp.begin();it!=mp.end();it++){
-          if(it->first==SDLK_LSHIFT || it->first==SDLK_RSHIFT){
-            shift_down=it->second;
-            continue;
-          }
-          if(it->first==SDLK_LCTRL || it->first==SDLK_RCTRL){
-            ctrl_down=it->second;
-            continue;
-          }
-          bool console_on_saved=console_on;
-          handle_console(it->first, it->second);// handles 1. console toggle 2. console itself
-          if(console_on_saved){
-            continue;
-          }
-          if(use_legacy_key_io) handle_key(it->first, it->second);
-          else handle_key_wayback(it->first,it->second);
+        if(event.key.keysym.sym==SDLK_LSHIFT || event.key.keysym.sym==SDLK_RSHIFT){
+          shift_down=key_down;
+          continue;
         }
+        if(event.key.keysym.sym==SDLK_LCTRL || event.key.keysym.sym==SDLK_RCTRL){
+          ctrl_down=key_down;
+          continue;
+        }
+        bool console_on_saved=console_on;
+        handle_console(event.key.keysym.sym, key_down);// handles 1. console toggle 2. console itself
+        if(console_on_saved){
+          continue;
+        }
+        handle_key_wayback(event.key.keysym.sym,key_down);
       } else if (event.type == SDL_TEXTINPUT) {
         input_text(event.text.text);
       }
@@ -274,12 +267,10 @@ void main_loop() {
         if(enable_auto_time_sync&&sync_on_resume){
           if(nc2000mode||nc3000mode){
             printf("sync time on power save resume\n");
-            void sync_time_2000();
             sync_time_2000();
           }
           if(nc1020mode){
             printf("sync time on power save resume\n");
-            void sync_time_1020();
             sync_time_1020();
           }
         }

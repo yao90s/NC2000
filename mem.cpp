@@ -4,48 +4,51 @@
 #include "mem.h"
 #include "nor.h"
 #include "rom.h"
-#include "io.h"
 #include "io_new.h"
 #include <cassert>
 
-#include "compare/pc1000bus.h"
-
-extern BusPC1000 *bus_pc1000;
 extern nc2k_states_t nc2k_states;
 
 uint8_t* memmap[8];
+// Unmapped BMI multiplexed ADBUS (MC0/1): open bus holds last AD[7:0] low-byte address (addr & 0xFF).
+static uint8_t unmapped_page_adbus[0x2000];
+// Unmapped parallel bus (non-ADBUS, e.g. SPDC1064): floating data bus (0xFF).
+static uint8_t unmapped_page_float[0x2000];
 
 
 void init_mem(){	
+	for (int i = 0; i < 0x2000; i++) {
+		unmapped_page_adbus[i] = i & 0xFF;
+		unmapped_page_float[i] = 0xFF;
+	}
 	memmap[0] = ram00;
 	super_switch(); //will segfault if commented out, since some legacy code is access the memmap
 }
 
-/*
-inline uint8_t & Peek8(uint8_t addr) {
-	return ram_buff[addr];
-}*/
-uint8_t & Peek16(uint16_t addr) {
-	auto ptr= &memmap[addr >> 13][addr & 0x1FFF];
-	if(nc1020tw_mode && debug_level>=2){
-		/*if(ptr>=&nor_buff[0] && ptr<&nor_buff[0]+32){
-			printf("access problem addr %04x, value=%02x, offset=%04x\n",addr,*ptr,int(ptr-&nor_buff[0]));
-			//printf("peek16 from nor %04x\n",addr);
-		}*/
-		if(ptr>=&nor_buff[16384]+6 && ptr<&nor_buff[16384]+12){
-			printf("access problem addr %04x, value=%02x, offset=%04x\n",addr,*ptr,int(ptr-&nor_buff[0]));
-			//printf("peek16 from nor %04x\n",addr);
-		}
-	}
-	return memmap[addr >> 13][addr & 0x1FFF];
+static inline uint8_t* get_unmapped_page() {
+	if (nc3000mode) return unmapped_page_float;
+	if (nc1020mode || nc2000mode || pc1000mode) return unmapped_page_adbus;
+	assert(false);
+	return unmapped_page_adbus;
 }
 
-//note: io read can cause side effect, so cannot use real io read
-uint8_t & Peek16Debug(uint16_t addr) {
+static inline bool is_unmapped_ramb_hi(uint16_t addr) {
+	// BFI_4M (p.13): single SPR4096 (CF[6:3]=0000, CF7=1) only has 4KB SRAM at 2000-2FFF.
+	// 3000-3FFF requires a 2nd SPR4096 (CF[6:3]=0001, e.g. nc1020tw); otherwise it is unmapped ADBUS.
+	return addr >= 0x3000 && addr < 0x4000
+		&& memmap[1] == ram_b
+		&& !(nc1020mode && nc1020tw_mode);
+}
+
+//this is a simplified version of memory access without side effected (e.g. io, nor)
+uint8_t & Peek16(uint16_t addr) {
 	if(addr<0x40){
 		return ram_io[addr];
 	}else if(addr<0x80){
 		return ram_40[addr-0x40];
+	}
+	if (is_unmapped_ramb_hi(addr)) {
+		return unmapped_page_adbus[addr & 0x1FFF];
 	}
 	return memmap[addr >> 13][addr & 0x1FFF];
 }
@@ -69,15 +72,7 @@ uint8_t Load(uint16_t addr) {
 	}
 
 	if (addr < IO_LIMIT) {
-		if(io_version== IO_V1){
-			return io_read[addr](addr);
-		} else if (io_version == IO_V2) {
-			return io_v2_read(addr);
-		} else if (io_version == IO_EMUX) {
-			return bus_pc1000->in(addr);
-		}else{
-			assert(false);
-		}
+		return io_v2_read(addr);
 	}
 
 	if (addr <0x80) {
@@ -93,7 +88,10 @@ uint8_t Load(uint16_t addr) {
 			memmap[0][0x45F] = wake_up_key;
 		}
 	}*/
-	return Peek16(addr);
+	if (is_unmapped_ramb_hi(addr)) {
+		return unmapped_page_adbus[addr & 0x1FFF];
+	}
+	return memmap[addr >> 13][addr & 0x1FFF];
 }
 void Store(uint16_t addr, uint8_t value) {
 	{
@@ -110,16 +108,7 @@ void Store(uint16_t addr, uint8_t value) {
 	}
 
 	if (addr < IO_LIMIT) {
-		if(io_version== IO_V1){
-			io_write[addr](addr, value);
-		}else if (io_version == IO_V2) {
-			io_v2_write(addr, value);
-		}else if (io_version == IO_EMUX) {
-			bus_pc1000->out(addr, value);
-		}else {
-			assert(false);
-		}
-
+		io_v2_write(addr, value);
 		return;
 	}
 
@@ -128,8 +117,11 @@ void Store(uint16_t addr, uint8_t value) {
 		return;
 	}
 
-	if (addr < 0x4000) {
-		Peek16(addr) = value;
+	if (addr < 0x2000) {
+		memmap[0][addr & 0x1FFF] = value;
+		return;
+	}
+	if (is_unmapped_ramb_hi(addr)) {
 		return;
 	}
 	uint8_t* page = memmap[addr >> 13];
@@ -162,70 +154,61 @@ void CStore(uint16_t addr, uint8_t value){
 }
 }
 
-uint8_t* GetBank(uint8_t bank_idx){
-
-	if((ram_io[0x0D]&0x3)!=0) {
-		if(debug_level>=99) printf("vol=%02x!!!!!!!!!!!!\n",ram_io[0x0D]&0x3);
+uint8_t* GetBank(uint8_t bank_idx) {
+	uint8_t volume_idx = ram_io[0x0D] & 0x03;
+	bool roa = ram_io[0x0A] & 0x80;
+	
+	assert(!pc1000mode);
+	if (nc3000mode) {
+		if (volume_idx != 0) return NULL;
+		if (!roa) return nor_banks[bank_idx % num_nor_pages];
+		if (bank_idx <= 1) return bank_idx == 0 ? ram00 : ram08;
+		return NULL;
 	}
-
-	uint8_t volume_idx = ram_io[0x0D];
-    if (bank_idx < num_nor_pages) { 
-		if(bank_idx >= 0x10 && nc1020mode && nc1020tw_mode){
-			//printf("bidx=%02x\n",bank_idx);
-		}
-
-		if(ram_io[0x0a] & 0x80){
-			if(debug_level>=2) printf("oops, GetBank bank_idx=%02x ram_io[0x0a]&0x80 is true\n",bank_idx);
-		}
-		//todo: improve emulation of non-exist nor pages?
-		//      current behavor is do not switch, is this correct? even if from ext_ram to nor
-		//      maybe whenever fall into nor range, should use last worked bank_idx
-    	return nor_banks[bank_idx];
-    } else if (bank_idx >= 0x80) {
-		if(nc3000mode){
+	if (nc1020mode) {
+		if (roa) return NULL;
+		if (repair_mode) {
+			// KEY1 pressed:
+			//   B1 (VOL=0, CF3=1): bank 0x00..0x7F -> rom_volume0[0x80..0xFF]
+			//   F1/F2 (VOL=0, CF6=1): bank 0x80..(0x80 + num_nor_pages - 1) -> nor_banks[0..num_nor_pages-1]
+			//   B2 (VOL=1), B3 (VOL=2): unchanged, bank 0x80..0xFF
+			if (volume_idx == 0) {
+				if (bank_idx < 0x80) {
+					return rom_volume0[bank_idx + 0x80];
+				}
+				if (bank_idx - 0x80 < num_nor_pages) {
+					return nor_banks[bank_idx - 0x80];
+				}
+				return NULL;
+			}
+			if (bank_idx >= 0x80 && volume_idx <= 2) {
+				uint8_t** vols[3] = { rom_volume0, rom_volume1, rom_volume2 };
+				return vols[volume_idx][bank_idx];
+			}
 			return NULL;
 		}
-		if(nc1020mode){
-			if ((volume_idx & 0x03)==0x01) {
-				return rom_volume1[bank_idx];
-			} else if ((volume_idx & 0x03)==0x02) {
-				return rom_volume2[bank_idx];
-			} else {
-				return rom_volume0[bank_idx];
-			}
+		if (bank_idx < num_nor_pages) {
+			return (volume_idx == 0) ? nor_banks[bank_idx] : NULL;
 		}
-
-		if(nc2000mode||nc3000mode){
-			//printf("<%x\n>",bank_idx);
-			//assert(bank_idx==0x80);
-
-			return nc2k_states.ext_ram;
+		if (bank_idx >= 0x80 && volume_idx <= 2) {
+			uint8_t** vols[3] = { rom_volume0, rom_volume1, rom_volume2 };
+			return vols[volume_idx][bank_idx];
 		}
-    }else{
-		if(debug_level>=1) printf("oops GetBank bank_idx=%02x invalid roa_bbs=%02x \n",bank_idx, ram_io[0x0a]);
+		return NULL;
 	}
-    return NULL;
+	if (nc2000mode) {
+		if (volume_idx != 0) return NULL;
+		if (!roa && bank_idx < num_nor_pages) return nor_banks[bank_idx];
+		if (roa && bank_idx >= 0x80) return nc2k_states.ext_ram;
+		return NULL;
+	}
+	assert(false);
+	return NULL;
 }
 
 void SwitchBank_2345(){
 	uint8_t bank_idx = ram_io[0x00];
-
-	if(nc3000mode) {
-		if(bank_idx ==0 && ram_io[0x0a]&0x80) {
-				memmap[2] = ram04;
-    			memmap[3] = ram06;
-    			memmap[4] = ram00;
-                memmap[5] = ram02;
-				return;
-		}
-		if(bank_idx ==1 && ram_io[0x0a]&0x80) {
-				memmap[2] = ram0c;
-    			memmap[3] = ram0e;
-    			memmap[4] = ram08;
-                memmap[5] = ram0a;
-				return;
-		}
-	}
+	uint8_t volume_idx = ram_io[0x0D] & 0x03;
 
 	if(pc1000mode){
 		uint8_t* bank;
@@ -259,52 +242,35 @@ void SwitchBank_2345(){
 		return; //pc1000mode nerver run to below
 	}
 
-
-
-	uint8_t* bank = GetBank(bank_idx);
-	if(bank_idx<0x80 && ram_io[0x0a]&0x80){
-		if(debug_level>=2)printf("oops, bank_idx=%02x ram_io[0x0a]&0x80 is true\n",bank_idx);
-	}
-	if(bank== NULL) return;
-	
-    memmap[2] = bank+ 0x4000;
-    memmap[3] = bank + 0x6000;
-    memmap[4] = bank + 0x0000;
-    memmap[5] = bank + 0x2000;
-
-	if(nc3000mode){
-		if(bank_idx==0){
-			memmap[2]=ram04;
-			memmap[3]=ram06;
+	if (nc1020mode || nc2000mode || nc3000mode) {
+		uint8_t* bank = GetBank(bank_idx);
+		if (bank == NULL) {
+			uint8_t* unmapped = get_unmapped_page();
+			memmap[2] = memmap[3] = memmap[4] = memmap[5] = unmapped;
+		} else {
+			memmap[2] = bank + 0x4000;
+			memmap[3] = bank + 0x6000;
+			memmap[4] = bank + 0x0000;
+			memmap[5] = bank + 0x2000;
 		}
-	}
-	if(nc1020mode||nc2000mode){
-		if(bank_idx==0){
-			if(ram_io[0x0a]&0x80){
-				//special case of roa=1 and bs=0;
-				memmap[2]=ram04;
-				memmap[3]=ram04;
-				memmap[4] = nc2k_states.ext_ram + 0x0000;   //todo: ext ram doesn't exist in nc1020, hwo to handle?
-				memmap[5] = nc2k_states.ext_ram + 0x2000;
-			}else{
-				memmap[2]=ram04;
-				memmap[3]=ram04;
-			}
+
+		bool ramv = nc2k_states.ext_reg[0x25] & 0x80;
+		if (bank_idx == 0 && (volume_idx == 0 || ramv)) {
+			if (nc3000mode) {
+				memmap[2] = ram04;
+				memmap[3] = ram06;
+			} else if (nc1020mode || nc2000mode) {
+				memmap[2] = ram04;
+				memmap[3] = ram04;
+			} else assert(false);
 		}
+		if (patch_table_experiment) {
+			void handle_patch_table_experiment();
+			handle_patch_table_experiment();
+		}
+		return;
 	}
-
-	if(nc1020mode){
-		/*if(bank_idx==0x80){     //this is incorrect for sure, dictionary result got corrupted
-				memmap[2] = nor_banks[0] + 0x4000;
-				memmap[3] = nor_banks[0] + 0x6000;
-		}*/
-
-	}
-
-	if(patch_table_experiment){
-		void handle_patch_table_experiment();
-		handle_patch_table_experiment();
-	}
+	assert(false);
 }
 
 uint8_t** GetVolumm(uint8_t volume_idx){
@@ -317,78 +283,85 @@ uint8_t** GetVolumm(uint8_t volume_idx){
 		} else {
 			return rom_volume0;
 		}
-		assert(false);
 	}
 	assert(false);
 }
 void Switch0x2000(){
-	if(nc1020mode){
-		memmap[1] = (ram_io[0x0d]&0x04 ? ram_b : ram02);
-		/*if(nc1020tw_mode){
-			if(ram_io[0x0d]&0x4){
-				if((ram_io[0x0]&0x10)==0){
-					memmap[1] = nc2k_states.ram_b;
-				}
-				else {
-					memmap[1] = nc2k_states.ram_b2;
-				}
-			}
-		}*/
-	}
-	if(nc2000mode){
-		memmap[1] = (ram_io[0x0d]&0x04 ? ram_b : ram02);
+	uint8_t volume_idx = ram_io[0x0d] & 0x03;
+	bool ramb = ram_io[0x0d] & 0x04;
+	if(nc1020mode || nc2000mode){
+		if(!ramb){
+			memmap[1] = ram02;
+		} else if(volume_idx == 0){
+			memmap[1] = ram_b;
+		} else {
+			// CE_R1..CE_R3: no chip on Vol 1..3 -> MC0/1 ADBUS open bus
+			memmap[1] = unmapped_page_adbus;
+		}
+		return;
 	}
 	if(nc3000mode){
-		memmap[1] = ram02;  //todo add RAMS (but it works without RAMS  logic)
+		// SPDC1064 p.4 & p.13: $0019 bits 2:0 = RAMS[2:0]
+		static uint8_t* const rams_pages[8] = {
+			ram02, ram02, ram04, ram06, ram08, ram0a, ram0c, ram0e
+		};
+		memmap[1] = rams_pages[ram_io[0x19] & 0x07];
+		return;
 	}
 	if(pc1000mode){
 		memmap[1] = ram02;
+		return;
 	}
+	assert(false);
 }
 
 void SwitchBbsBios_67(){
-	uint8_t** candidate_for_bbs;
-	uint8_t* bbs_pages[0x10];
-	if(pc1000mode){
-		uint8_t volume_idx = ram_io[0x0D];
+	uint8_t volume_idx = ram_io[0x0D] & 0x03;
+	uint8_t bbs_idx = ram_io[0x0A] & 0x0f;
+	uint8_t** candidate_for_bbs = NULL;
+	if (pc1000mode) {
 		candidate_for_bbs = GetVolumm(volume_idx);
-	}
-
-	if(nc2000mode||nc3000mode||nc1020mode){
+	} else if (nc1020mode && repair_mode) {
+		// KEY1 pressed: B1 (rom_volume0[0x80..0x83]) occupies bank 0..3 for BBS/BIOS ($C000-$FFFF)
+		candidate_for_bbs = rom_volume0 + 0x80;
+	} else if (nc1020mode || nc2000mode || nc3000mode) {
 		candidate_for_bbs = nor_banks;
-	}
+	} else assert(false);
 
+	uint8_t* bbs_pages[0x10];
 	for (int i=0; i<4; i++) {
-		bbs_pages[i * 4] = candidate_for_bbs[i]+0x4000;
+		bbs_pages[i * 4]     = candidate_for_bbs[i] + 0x4000;
 		bbs_pages[i * 4 + 1] = candidate_for_bbs[i] + 0x6000;
 		bbs_pages[i * 4 + 2] = candidate_for_bbs[i] + 0x0000;
 		bbs_pages[i * 4 + 3] = candidate_for_bbs[i] + 0x2000;
 	}
 
-	uint8_t bbs_idx = ram_io[0x0A]&0x0f;
 	memmap[6] = bbs_pages[bbs_idx];
 	memmap[7] = bbs_pages[1];
 
+	if (pc1000mode) {
+		if (bbs_idx == 1) {
+			memmap[6] = (ram_io[0x0d] & 0x01) ? (nor_banks[0] + 0x6000) : ram04;
+		}
+	} else if (nc1020mode || nc2000mode || nc3000mode) {
+		bool exc = ram_io[0x1A] & 0x80;
+		bool ramv = nc2k_states.ext_reg[0x25] & 0x80;
+		uint8_t* unmapped = get_unmapped_page();
 
-	if(bbs_idx ==1){
-		if(nc1020mode){
-			memmap[6] = ram04;
+		if (exc && volume_idx != 0) {
+			memmap[6] = unmapped;
+			memmap[7] = unmapped;
 		}
-		if(nc2000mode){
-			memmap[6]=ram04;
-		}
-		if(nc3000mode){
-			memmap[6]=ram06;
-		}
-
-		if(pc1000mode){
-			if(ram_io[0x0d]&0x01){
-				memmap[6] = nor_banks[0]+0x6000;
-			}else{
-				memmap[6] = ram04;
+		if (bbs_idx == 1) {
+			if (!exc || volume_idx == 0 || ramv) {
+				if (nc3000mode) memmap[6] = ram06;
+				else if (nc1020mode || nc2000mode) memmap[6] = ram04;
+				else assert(false);
+			} else {
+				memmap[6] = unmapped;
 			}
 		}
-	}
+	} else assert(false);
 }
 void SwitchZP40(){
 	uint8_t value= ram_io[0xf];
@@ -449,142 +422,4 @@ void super_switch(){
 	SwitchBbsBios_67();
 	SwitchBank_2345();
 	SwitchZP40();
-}
-
-//experiment hacking code, not really needed, only for hardware authentic.
-//  disabled by deault. need rewrite
-void handle_patch_table_experiment(){
-	unsigned char *patch_table=nc2k_states.patch_table;
-	int bank_idx = ram_io[0x00];
-	if(nc1020mode &&!nc1020tw_mode){
-		if(true) {
-			static bool patched=false;
-			if(bank_idx==0x9d  &&  patch_table[0x1e]==0x9d&&  patch_table[0x1f]==0xa0 && !patched){
-				patched=true;
-				printf("!!!!aaaa\n");
-				for(int i=0;i<256;i++){
-					printf("%02x ",memmap[5][i]);
-				}
-				printf("\n");
-				
-				//assert(memcmp(memmap[5],nor_buff+491520,0x1000)==0);
-				for(int i=0;i<256;i++){
-					printf("%02x ",*(nor_buff+491520 +i));
-				}
-				printf("\n");
-				memcpy(memmap[5],nor_buff+491520,0x1000);
-			}
-		}
-		if(true)
-		{
-			static bool patched=false;
-			if(bank_idx==0x8f && patch_table[0x1c]==0x8f&&  patch_table[0x1d]==0x50 && !patched){
-				patched=true;
-				printf("!!!!bbb\n");
-				for(int i=0;i<256;i++){
-					printf("%02x ",memmap[2][i+0x1000]);
-				}
-				printf("\n");
-				
-				for(int i=0;i<256;i++){
-					printf("%02x ",*(nor_buff+495616 +i));
-				}
-				printf("\n");
-				//assert(memcmp(memmap[2]+0x1000,nor_buff+495616,0x1000)==0);
-
-				memcpy(memmap[2]+0x1000,nor_buff+495616,0x1000);
-			}
-		}
-		if(true){
-			static bool patched=false;
-			if(bank_idx==0x8f && patch_table[0x1a]==0x8f&&  patch_table[0x1b]==0xb0 && !patched){
-				patched=true;
-				printf("!!!!ccc\n");
-				for(int i=0;i<256;i++){
-					printf("%02x ",memmap[5][i+0x1000]);
-				}
-				printf("\n");
-				
-				
-				
-				for(int i=0;i<256;i++){
-					printf("%02x ",*(nor_buff+499712 +i));
-				}
-				printf("\n");
-				//assert(memcmp(memmap[5]+0x1000,nor_buff+499712,0x1000)==0);
-
-
-				memcpy(memmap[5]+0x1000,nor_buff+499712,0x1000);
-			}
-		}
-	}
-
-	if(nc1020tw_mode && bank_idx==0x90 && ((ram_io[0x0d]&0x3) ==0)){
-		if(true)
-		{
-			static bool patched=false;
-			if(patch_table[0x1e]==0x90&&  patch_table[0x1f]==0x40 && !patched){
-				patched=true;
-				printf("!!!!aaaa\n");
-				for(int i=0;i<256;i++){
-					printf("%02x ",memmap[2][i]);
-				}
-				printf("\n");
-				
-
-				
-				for(int i=0;i<256;i++){
-					printf("%02x ",*(nor_buff+491520+512*1024 +i));
-				}
-				printf("\n");
-				//assert(memcmp(memmap[2],nor_buff+491520+512*1024,0x1000)==0);
-
-				memcpy(memmap[2],nor_buff+491520+512*1024,0x1000);
-			}
-		}
-		if(true)
-		{
-			static bool patched=false;
-			if(patch_table[0x1c]==0x90&&  patch_table[0x1d]==0x50 && !patched){
-				patched=true;
-				printf("!!!!bbb\n");
-				for(int i=0;i<256;i++){
-					printf("%02x ",memmap[2][i+0x1000]);
-				}
-				printf("\n");
-				
-				
-				
-				for(int i=0;i<256;i++){
-					printf("%02x ",*(nor_buff+495616+512*1024 +i));
-				}
-				printf("\n");
-				//assert(memcmp(memmap[2]+0x1000,nor_buff+495616+512*1024,0x1000)==0);
-
-				memcpy(memmap[2]+0x1000,nor_buff+495616+512*1024,0x1000);
-			}
-		}
-		if(true){
-			static bool patched=false;
-			if(patch_table[0x1a]==0x90&&  patch_table[0x1b]==0xb0 && !patched){
-				patched=true;
-				printf("!!!!ccc\n");
-				for(int i=0;i<256;i++){
-					printf("%02x ",memmap[5][i+0x1000]);
-				}
-				printf("\n");
-				
-				
-				
-				for(int i=0;i<256;i++){
-					printf("%02x ",*(nor_buff+499712+512*1024 +i));
-				}
-				printf("\n");
-				//assert(memcmp(memmap[5]+0x1000,nor_buff+499712+512*1024,0x1000)==0);
-
-
-				memcpy(memmap[5]+0x1000,nor_buff+499712+512*1024,0x1000);
-			}
-		}
-	}	
 }

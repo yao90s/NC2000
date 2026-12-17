@@ -14,11 +14,11 @@ The device has following hardware:
 * 512K x 8 Bit Nor Flash with Bus Flash interface, named SPR4096 (`nor.cpp` `nor.h`)
 * 32M x 8 Bit NAND Flash Memory, supplied by either Samsung or Toshiba (`nand.cpp` and `nand.h`)
 * 24K internal ram, 32K external ram, 4k addition ram built inside SPR4096  (`ram.cpp` and `ram.h`)
-* 00h~03Fh as special registers of SoC, also called IO Ports (`io.cpp` `io.h`)
+* 00h~03Fh as special registers of SoC, also called IO Ports (`io_new.cpp` and `io_new.h`)
 * memory mapping from 0000h~FFFFh controlled by `00h` as "bank switch", `0Ah[0:3]` as "BIOS bank switch", `0Ah[8]` as "ROM/RAM select", `0D[0:1]` as "volume select", `0D[2]` as "ramb select" (`mem.cpp` `mem.h`)
 * 160*80 LCD with SPLD803A as LCD driver (`display.cpp` and `display.h`)
-* SPDS104A DSP with speaker (`sound.cpp` and `sound.h` and `dsp` folder)
-* QWERT keyboard (`key.cpp` and `key.h`)
+* SPDS104A DSP with speaker (`sound.cpp` and `sound.h` and `dsp_new/`)
+* QWERT keyboard (`key_new.cpp` and `key_new.h`)
 * IrDA and Serial port (UART protocol) (`iv_uart.cpp` and `iv_uart.h`)
 
 PCB layout:
@@ -96,6 +96,7 @@ known issues and the debug switches are in [NOTES.md](NOTES.md).**
 * 超频
 
 经测试支持的rom:
+* nc2000a `官方3.3`
 * nc2000c `官方3.5`
 * nc2600c `官方3.2`, `3.5内核 by 73139`,`3.5内核简体版 by luxietian` ,`4.1内核 by qiqi`, `4.1内核保留剑桥版 by qiqi`, `非常4.2内核 by 41824984`, `5.0内核 by epc`
 * 哈电族nc2000 `官方3.6B`
@@ -177,7 +178,7 @@ nc2000.exe --pixel-size 3 --gap-size 1 --lcd-scale 1
 
 ### 下载相关命令
 
-`create_dir folder1`： 在文曲星当前目录内创建一个名为`foler1`的目录。 
+`mkdir dir1`：在文曲星当前目录内创建一个名为`dir1`的目录。(早期版本写作`create_folder`)
 
 `put A.bas B.bas` ：把电脑的`A.bas`下载到文曲星的当前目录，命名为`B.bas`
 
@@ -188,8 +189,8 @@ nc2000.exe --pixel-size 3 --gap-size 1 --lcd-scale 1
 
 #### Note
 
-1. 如何切换当前目录呢？ 你在文曲星上打开资源管理器，进入哪个目录，哪个目录就是你的当前目录。
-2. 以上命令需要文曲星在进入系统以后才可以运行。
+1. 以上命令需要文曲星在进入系统以后才可以运行。
+2. 如何切换当前目录呢？ 你在文曲星上打开资源管理器，进入哪个目录，哪个目录就是你的当前目录。(命令`file_manager`或`f`可以快速打开文件管理器)
 3. `put`命令是把文件原封不动下载到文曲星。文曲星常见的bin是加密的，需要先解密才能传到文曲星上用。 见wiki [bin加密解密](https://github.com/wangyu-/NC2000/wiki/bin%E5%8A%A0%E5%AF%86%E8%A7%A3%E5%AF%86)
 
 ### flash保存

@@ -7,11 +7,12 @@
 #include "ram.h"
 #include "state.h"
 #include "misc/disassembler.h"
-#include "compare/pc1000bus.h"
 #include "io_new.h"
 #include "iv_uart.h"
 #include "sound.h"
-#include "nand.h"
+#include "dsp_new/dsp_cmd.h"
+#include "rtc.h"
+#include "timer_ab.h"
 
 #define qDebug(...)
 
@@ -19,51 +20,57 @@
 extern nc2k_states_t nc2k_states;
 static u64_t& cycles = nc2k_states.cycles;
 static u64_t& last_cycles = nc2k_states.last_cycles;
+
+static u64_t& p_cycles = nc2k_states.p_cycles;
+static u64_t& last_p_cycles = nc2k_states.last_p_cycles;
+
 static uint8_t * rtc_reg=nc2k_states.ext_reg;
 static uint8_t * ext_reg=nc2k_states.ext_reg;
 //static uint8_t& interr_flag = nc2k_states.interr_flag;
 
-static bool& time_adjusted=nc2k_states.time_adjusted;
 static bool& do_warm_reset=nc2k_states.do_warm_reset;
 
 BusWrapper *dummy_bus;
-BusPC1000 *bus_pc1000;
 C6502 *c6502;
 
 void init_cpu_new(){
 	if(cpu){delete cpu; cpu=nullptr;}
 	if(c6502){delete c6502; c6502=nullptr;}
 	if(dummy_bus){delete dummy_bus; dummy_bus=nullptr;}
-	if(bus_pc1000){delete bus_pc1000; bus_pc1000=nullptr;}
 
-	if(io_version == IO_V1 || io_version == IO_V2){
-		if(cpu_version== CPU_HANDYPSP) {
-			cpu=new CPUInterface();
-		} else if(cpu_version==CPU_EMUX) {
-			dummy_bus=new BusWrapper();
-			c6502 = new C6502(dummy_bus);
-			cpu = new CPUInterface(c6502);
-		} else {
-			assert(false);
-		}
-	}else if(io_version == IO_EMUX){
-		//emux io只能运行于pc1000mode + bus_pc1000
-		assert(pc1000mode);
-		assert(cpu_loop_version==CPU_RUN3);
-		bus_pc1000=new BusPC1000();
-		c6502=new C6502(bus_pc1000);
+	initialize_illegal_op_tables();
+
+	if(cpu_version== CPU_HANDYPSP) {
+		cpu=new CPUInterface();
+	} else if(cpu_version==CPU_EMUX) {
+		dummy_bus=new BusWrapper();
+		c6502 = new C6502(dummy_bus);
 		cpu = new CPUInterface(c6502);
-		bus_pc1000->cpu=c6502;
-	}else{
-		printf("unknown io version %d\n", io_version);
+	} else {
 		assert(false);
+	}
+
+	if(cpu_loop_version==CPU_RUN1 && cpu_version!=CPU_HANDYPSP){
+		printf("cpu_loop1 can only be used with handypsp cpu\n");
+		exit(-1);
+	}
+
+	if(cpu_loop_version==CPU_RUN3){
+		cpu->set_irq_mode(IrqMode::IRQ_LINE);
+	}else{
+		cpu->set_irq_mode(IrqMode::IRQ_NOW_OR_LATCHED);
 	}
 	
 }
 
-bool trigger_every_x_ms(int x){
+int trigger_every_x_cycle(int x){
+	uint32_t trigger_cycles= x;
+	return cycles/trigger_cycles - last_cycles/trigger_cycles;
+}
+
+int trigger_every_x_ms(int x){
 	uint32_t trigger_cycles=  CYCLES_SECOND*x/1000;
-	return (cycles/trigger_cycles > last_cycles/trigger_cycles);
+	return cycles/trigger_cycles - last_cycles/trigger_cycles;
 }
 
 int trigger_x_times_per_s(int x){
@@ -71,118 +78,9 @@ int trigger_x_times_per_s(int x){
 	return cycles/trigger_cycles - last_cycles/trigger_cycles;
 }
 
-void setTime1000emux() {
-	const int ADDR_POWER_UP_FLAG = 0x435;
-	const int ADDR_WATCH_DOG = 0x468;
-	const int ADDR_IDLESEC = 0x471;
-    const int ADDR_HOUR = 0x469;
-    const int ADDR_YEAR = 0x46c;
-
-    bus_pc1000->write(ADDR_IDLESEC, 0); //设置idlesec为0，禁止自动关机
-    int year = bus_pc1000->read(ADDR_YEAR) + 1881;
-    if (year == 2000) {
-		/*SYSTEMTIME sys;
-		GetLocalTime(&sys);
-        bus->write(ADDR_YEAR, sys.wYear - 1881);
-        bus->write(ADDR_YEAR + 1, sys.wMonth - 1);
-        bus->write(ADDR_YEAR + 2, sys.wDay - 1);
-        bus->write(ADDR_HOUR, sys.wHour);
-        bus->write(ADDR_HOUR + 1, sys.wMinute);
-        bus->write(ADDR_HOUR + 2, sys.wSecond * 2);*/
-    }
-}
-
-#define	TR_s		0x0
-#define	TR_m		0x01
-#define	TR_h		0x02
-#define	TR_d		0x03
-#define	TR_ms		0x04
-#define	AR_s		0x05
-#define	AR_m		0x06
-#define	AR_h		0x07
-#define	RTC_CTRL	0x0a
-#define	INT_CLEAR	0x0b
-// from nc3000lee1.1 version
-unsigned char chk_ar()
-{
-	unsigned char alm=0;
-	if((rtc_reg[AR_h]&0x80))
-		{
-		alm=1;
-		if((rtc_reg[AR_h]&0x1f)!=(rtc_reg[TR_h]&0x1f))
-			return	0;
-		}
-	if((rtc_reg[AR_m]&0x80))
-		{
-		alm=1;
-		if((rtc_reg[AR_m]&0x3f)!=(rtc_reg[TR_m]&0x3f))
-			return	0;
-		}
-	if((rtc_reg[AR_s]&0x80))
-		{
-		alm=1;
-		if((rtc_reg[AR_s]&0x3f)!=(rtc_reg[TR_s]&0x3f))
-			return	0;
-		}
-	return	alm;
-}
-
-void bumpRTC(){
-	rtc_reg[TR_s] = (rtc_reg[TR_s] & 0x3f) + 1;
-	if (rtc_reg[TR_s] < 60) return;
-	rtc_reg[TR_s] = 0;
-	rtc_reg[TR_m] = (rtc_reg[TR_m] & 0x3f) + 1;
-	if (rtc_reg[TR_m] < 60) return;
-	rtc_reg[TR_m] = 0;
-
-	const uint8_t hour = (rtc_reg[TR_h] & 0x1f) + 1;
-	if (hour < 24) {
-		rtc_reg[TR_h] = (rtc_reg[TR_h] & 0xe0) | hour;
-		return;
-	}
-	// Bits 7:6 of TR_h store the upper two bits of the day counter.
-	const uint16_t day = (((rtc_reg[TR_h] & 0xc0) << 2) + rtc_reg[TR_d] + 1) & 0x3ff;
-	rtc_reg[TR_d] = static_cast<uint8_t>(day);
-	rtc_reg[TR_h] = ((day >> 8) << 6) | (rtc_reg[TR_h] & 0x20);
-}
-
-int get_adjusted_year(int year){
-	if(year<1932) {
-		printf("invalid year %d, use 1932 instead\n",year);
-		return 1932;
-	}
-	if(year<2032) return year;
-	printf("current year %d is too large for wqx, adjusted to %d\n",year, 2004+ (year-2004)%28);
-	return 2004+ (year-2004)%28;
-}
-
-void sync_time_2000(){
-		printf("sync_time() called\n");
-		time_t current_time = time(NULL);
-		struct tm *local_time = localtime(&current_time);
-		int adjusted_year=get_adjusted_year(local_time->tm_year + 1900);
-		Store(0x3fa, adjusted_year + 0x7a - 2003);
-		Store(0x3fb, local_time->tm_mon);
-		Store(0x3fc, local_time->tm_mday-1);
-		//Store(0x3fd, local_time->tm_wday);
-		rtc_reg[TR_h]=(rtc_reg[TR_h]&0xe0)|local_time->tm_hour;
-		rtc_reg[1]=local_time->tm_min;
-		rtc_reg[0]=local_time->tm_sec;
-}
-
-void sync_time_1020(){
-	if(nc1020tw_mode) return;
-	printf("sync_time() called\n");
-	time_t current_time = time(NULL);
-	struct tm *local_time = localtime(&current_time);
-	int adjusted_year=get_adjusted_year(local_time->tm_year + 1900);
-	Store(0x472, adjusted_year + 0x7a - 2003);
-	Store(0x473, local_time->tm_mon);
-	Store(0x474, local_time->tm_mday-1);
-	//Store(0x3fd, local_time->tm_wday);
-	rtc_reg[TR_h]=(rtc_reg[TR_h]&0xe0)|local_time->tm_hour;
-	rtc_reg[1]=local_time->tm_min;
-	rtc_reg[0]=local_time->tm_sec;
+int trigger_every_x_p_cycle(int x){
+	uint32_t trigger_cycles= x;
+	return p_cycles/trigger_cycles - last_p_cycles/trigger_cycles;
 }
 
 bool is_clk_off(){
@@ -190,8 +88,7 @@ bool is_clk_off(){
 }
 void set_clk_on(){
 	uint8_t value=ram_io[0x05];
-	value&= 0x1f;
-	value|=0x3<<5;
+	value&= 0x1f; // CKS2-0 -> 000 (OSC/8), matches RESCPUB
 	Store(0x05,value);
 }
 void warm_reset_if_clkoff(){
@@ -200,22 +97,12 @@ void warm_reset_if_clkoff(){
 		printf("warm reset!!\n");
 	}
 }
-void cold_reset(){
-	nc2k_cold_reset();
-	//memset(ram_io,0,0x40);
-	cpu->reset();
-}
-void warm_reset(){
-	nc2k_warm_reset();
-	cpu->reset();
-}
 void debug_pc(){
-	uint8_t & Peek16Debug(uint16_t addr);
 	if(debug_level>=9){
 		unsigned char buf[10];
-		buf[0]=Peek16Debug(cpu->PC);
-		buf[1]=Peek16Debug(cpu->PC+1);
-		buf[2]=Peek16Debug(cpu->PC+2);
+		buf[0]=Peek16(cpu->PC);
+		buf[1]=Peek16(cpu->PC+1);
+		buf[2]=Peek16(cpu->PC+2);
 		buf[3]=0;
 		if(buf[0]==0x00){
 			printf("brk %02x %02x %02x\n",buf[0],buf[1],buf[2]);
@@ -224,9 +111,9 @@ void debug_pc(){
 	}
 	if(enable_debug_pc||enable_dyn_debug||enable_dyn_debug_next_n){
 		unsigned char buf[10];
-		buf[0]=Peek16Debug(cpu->PC);
-		buf[1]=Peek16Debug(cpu->PC+1);
-		buf[2]=Peek16Debug(cpu->PC+2);
+		buf[0]=Peek16(cpu->PC);
+		buf[1]=Peek16(cpu->PC+1);
+		buf[2]=Peek16(cpu->PC+2);
 		buf[3]=0;
 
 		//printf("tick=%lld ",tick /*, reg_pc*/);
@@ -245,7 +132,7 @@ void debug_pc(){
 		//getchar();
 	}
 	if(debug_level>=1 || enable_assert_for_wqx_software){
-		if(Peek16Debug(cpu->PC)==0x00 && Peek16Debug(cpu->PC+1)==0x00 && Peek16Debug(cpu->PC+2)==0x00){
+		if(Peek16(cpu->PC)==0x00 && Peek16(cpu->PC+1)==0x00 && Peek16(cpu->PC+2)==0x00){
 			if(debug_level>=1)printf("oops brk 0000!!!!!!!!!!!!!!!!!!!!!!\n");
 			if(enable_assert_for_wqx_software) assert(false);
 		}
@@ -253,86 +140,44 @@ void debug_pc(){
 
 }
 
-bool pc1000mode_normal(){
-	return pc1000mode && io_version!= IO_EMUX;
-}
-
-bool pc1000mode_emux(){
-	return pc1000mode && io_version== IO_EMUX;
-}
-
 void cpu_run3(){
 	if(do_warm_reset){
 		do_warm_reset=0;
 		//prepare_soft_reset(); //shouldn't call here
 		nc2k_warm_reset();
-		cpu->reset();
 	}
-	char *peeked_msg=peek_message();
-	if(peeked_msg){
+	if(has_message()){
 		bool need_wait=false;
-		string cmd=split_s(string(peeked_msg), " ")[0];
+		string msg=peek_message();
+		auto cmds=split_s(msg, " ");
+		if(cmds.empty()){
+			consume_message(msg);
+			return;
+		}
+		string cmd=cmds[0];
 		string translate_cmd_alias(string name);
 		cmd=translate_cmd_alias(cmd);
 		//printf("cmd is %s\n",cmd.c_str());
-		if(cmd=="file_manager"||cmd=="put"||cmd=="get"||cmd=="create_dir"||cmd=="create_dir_hex"){
+		if(cmd=="file_manager"||cmd=="put"||cmd=="putx"||cmd=="get"||cmd=="mkdir"||cmd=="mkdir_hex"){
 			need_wait=true;
 			//printf("need wait!!\n");
 		}
-		if(!need_wait||(cpu->P()&4)==0)
+		if(!need_wait||(!cpu->I() && !cpu->effective_I()))
 		{
-			if(cmd=="file_manager"||cmd=="put"||cmd=="get"){
-				speed_scaledown=1;
+			if(cmd=="file_manager"||cmd=="put"||cmd=="putx"||cmd=="get"){
+				ram_io[0x05]=(ram_io[0x05]&0x1f)|(3<<5); //set cks to highest
 				if(debug_level>=1) printf("set cks to highest\n");
 			}
-			string msg=get_message();
-			if(!msg.empty()){
-				handle_cmd(msg);
-			}
+			consume_message(msg);
+			handle_cmd(msg);
 		}
 	}
 	if(reload_pending){
 		return;
 	}
 
-	if(nc2000mode){
-		bool is_nc2600_rom(void);
-		if(is_nc2600_rom()){
-			if(!time_adjusted && Peek16(0x3fa)==0x7a &&rtc_reg[0]==1){
-				time_adjusted=1;
-				if(enable_auto_time_sync) sync_time_2000();
-			}
-		}else{
-			if(!time_adjusted && Peek16(0x3fa)==0x79 &&rtc_reg[0]==1){
-				time_adjusted=1;
-				if(enable_auto_time_sync) sync_time_2000();
-			}
-		}
-	}
-	if(nc3000mode){
-		if(!time_adjusted && Peek16(0x3fa)==0x7b &&rtc_reg[0]==1){
-			time_adjusted=1;
-			if(enable_auto_time_sync) sync_time_2000();
-		}	
-	}
-	if(nc1020mode){
-		if(!nc1020tw_mode){
-			bool & time_adjusted_phase2=nc2k_states.nc1020_time_adjusted_phase2;
-			u64_t & time_adjusted_cycle=nc2k_states.nc1020_time_adjusted_cycle;
-			if(!time_adjusted && Peek16(0x472)==0x79 /*&&rtc_reg[0]==1*/){
-				time_adjusted=1;
-				time_adjusted_cycle=cycles;
-				if(enable_auto_time_sync) {
-					sync_time_1020();
-				}
-			}
-			else if(!time_adjusted_phase2 &&time_adjusted && cycles - time_adjusted_cycle > CYCLES_SECOND/100){
-				time_adjusted_phase2=1;
-				if(enable_auto_time_sync) {
-					sync_time_1020();
-				}
-			}
-		}
+	if(enable_auto_time_sync) {
+		sync_time_if_factory_value();
 	}
 	//tick++;
 
@@ -348,110 +193,77 @@ void cpu_run3(){
 		}
 	}
 
-	uint32_t expect_cycles=cpu_batch;
-	uint32_t CycleDelta;
-	if(is_clk_off()){
-		CycleDelta=expect_cycles;
+	//right now cks is handled at cpu_batch granularity
+	//todo: it can be improved to instruction granularity
+	bool clk_off = is_clk_off();
+	if(clk_off){
 		last_cycles=cycles;
-		cycles+=CycleDelta;
-	}
-	else if(enable_emulate_cks){
-		//TODO FIX ME
-		//todo study datasheet of how speed affect timers
-		expect_cycles/=speed_scaledown;
-		CycleDelta=cpu->execute(expect_cycles);
+		last_p_cycles=p_cycles;//this cannot be omitted
+		cycles+=cpu_batch;
+		//p cycles don't change at all
+	}else{
+		int speed_scaledown=1;
+		if(enable_emulate_cks) speed_scaledown=cks_to_speed_scaledown(ram_io[0x05]>>5);
+		int expect_cycles=cpu_batch/speed_scaledown;
+		int delta=cpu->execute(expect_cycles);
 		last_cycles=cycles;
-		cycles+=CycleDelta*speed_scaledown;
-	}
-	else{
-		CycleDelta=cpu->execute(expect_cycles);
-		last_cycles=cycles;
-		cycles+=CycleDelta;
+		last_p_cycles=p_cycles;
+		p_cycles+=delta;//todo: change more events to p_cycle based
+		cycles+=delta*speed_scaledown;
 	}
 
-	if(pc1000mode){
-		//magic number to fit pc1000emux's timer0,timer1 and timerA code
-		//todo: better emulation
-		if(int trigger_cnt=trigger_x_times_per_s(576*50)){
-			for(int i=0;i<trigger_cnt;i++){
-				if(/*nc1020mode||nc2000mode||nc3000mode||*/pc1000mode_normal()) {
-					//timerA/B are usually for record and play
-					//looks like nobody use timerA on nc1020/nc2000
-					if(setTimerA()){
-						//note: in orignally pc1000emux, it doesn't set irq pending here
-						cpu->set_irq_pending();
-					}
-				}
-				if(pc1000mode_emux()) {
-					bus_pc1000->setTimer();
-					if (bus_pc1000->setTimer0()) {
-						//timer0用于录放音，蜂鸣器音乐
-						bus_pc1000->setIrqTimer0();
-						//printf("irq1!\n");
-						cpu->irq_now();
-					}
-					if (bus_pc1000->setTimer1()) {
-						//timer1用于秒表的百分之一秒，每秒200次
-						bus_pc1000->setIrqTimer1();
-						cpu->irq_now();
-						//printf("irq2!\n");
-					}
-				}
-			}
-		}
-	}
 
-	if(nc1020mode||nc2000mode||nc3000mode||(pc1000mode_normal())) {
-		bool KeepTimer01( unsigned int cpuTick);
-		int delta= CycleDelta;
-		if(nc1020mode||nc2000mode){
-			long long scaled_last_cycles = last_cycles*timer01_speed_fix;
-			long long scaled_cycles = cycles*timer01_speed_fix;
-			delta= scaled_cycles - scaled_last_cycles;
+	if(!clk_off && (nc1020mode||nc2000mode||nc3000mode||pc1000mode)) {
+		bool KeepTimer01_new(uint64_t last_p_cycles, uint64_t p_cycles);
+		long long scaled_last_p_cycles = last_p_cycles;
+		long long scaled_p_cycles = p_cycles;
+		if(timer01_speed_fix!=1){
+			scaled_last_p_cycles *= timer01_speed_fix;
+			scaled_p_cycles *= timer01_speed_fix;
 		}
-		if(KeepTimer01(delta)){
+		if(KeepTimer01_new(scaled_last_p_cycles, scaled_p_cycles)){ //note: during clk off timer01 is auto shut down because p_cycle doesn't move, so if !clk_off is not really needed
 				if(enable_dyn_debug_next_n) printf("time to timer01!!!!\n");
-				cpu->set_irq_pending();
 		}
-	}
-	if(nc2000mode||nc3000mode||nc1020mode){
+
+		timer_ab_step(last_cycles, cycles);
+
 		//timebase is trigged by address line of lcd, 
 		//the trigger rule is complex, it depends on TBC cps and cpf.
 		//for simplicty just use fixed value
 
-		//nc2000 use TBC=0c, pc1000 use TBC=0a
-		//in theory the value should be not same as pc1000's.  someone say tc808's is 13x
-		//this affect tetris speed,
-		if(trigger_x_times_per_s(185)){//14.7456/3*1000000/13/(2^11) ~= 184.6??
-			if (timeBaseEnable()) {
-				setIrqTimeBase();
-				cpu->set_irq_pending();
+		//timebase affect's game music speed
+
+		//nc2000 and nc3000 use TBC=0c, pc1000 and nc1020 use TBC=0a
+		if(nc1020mode||pc1000mode) {
+			// for nc1020:
+			// tbc=0x0a, so L8 triggers TBI interrupt, it happens every time L8 flips from 0 to 1
+			// from 09c0 to 0x0fff, L8 flips 0->1 three times.
+			// since cps=011, cp=p/4, cp=3686400/4=921600    (every bit triggers a cp) 
+			// lp=cp/160=921600/160=5760     (a row contains 160 bits)
+			// fp=5760/80=72   (agree with document value)
+			// freq_tbi=72*3=216     (compared with physical wqx game music, sounds correct)
+			if(trigger_every_x_cycle(CYCLES_SECOND/216)){  //if use trigger_every_x_p_cycle(), key is too laggy
+				if (timeBaseEnable()) {
+					setIrqTimeBase();
+				}
 			}
 		}
-	}
-	if(pc1000mode_normal()){
-		if(trigger_x_times_per_s(250)){
-			if (timeBaseEnable()) {
-				if(enable_dyn_debug_next_n) printf("time to timebase, timebase is enabled!!!!\n");
-				setIrqTimeBase();
-				cpu->set_irq_pending();
-			}
-			else{
-				if(enable_dyn_debug_next_n) printf("time to timebase!!!! but it's not enabled!!!!\n");
-			}
-		}
-	}
-	if(pc1000mode_emux()){
-		if(trigger_x_times_per_s(250)){
-			if (bus_pc1000->timeBaseEnable()) {
-				//timebase中断为4ms一次，主要用于键盘扫描
-				bus_pc1000->setIrqTimeBase();
-				cpu->irq_now();
+
+		if(nc2000mode||nc3000mode) {
+			// for nc2000 only:
+			// tbc=0x0c, so L10 triggers TBI interrupt, it happens every time L10 flips from 0 to 1
+			// from 0x1830 to 0x1fff, L10 flips 0->1 only 1 time.  but 1 sounds too slow, 2 sounds correct. (compared with physical wqx game music)
+			// freq_tbi=fp*2=73.8*2=147.6
+			// update: spdc1024 changed the cp source from P to OSC, there is probably some undocumented behavior
+			if(trigger_every_x_cycle(CYCLES_SECOND*10/1476)){
+				if (timeBaseEnable()) {
+					setIrqTimeBase();
+				}
 			}
 		}
 	}
 
-	if(nc1020mode||nc2000mode||nc3000mode){
+	if(nc1020mode||nc2000mode||nc3000mode){//kept running after clock off
 		int n=256;
 		if(rtc_speed!=1.0) {
 			n=int(256*rtc_speed);
@@ -460,6 +272,7 @@ void cpu_run3(){
 		// in some extreme cases, rtc might trigger faster than cpu execution
 		// e.g. when speed_scaledown=512 and CYCLES_SECOND is underclocked to a low value
 		// but practically, trigger256 should be either 0 or 1
+		// update: this is no longer a concern in new implementation with p_cycles, but kept for robustness
 		for(int i=0;i<trigger256;i++)
 		{
 			rtc_reg[TR_ms]++;
@@ -497,14 +310,6 @@ void cpu_run3(){
 				}
 			}
 
-			if(nc1020mode){ //a hack to make nc1020 physical dumped nor work. todo:fixme
-				if(trigger256_cnt%2==1){
-						ram_io[0x0c]|=0x01;
-				}
-				else{
-						ram_io[0x0c]&=0xfe;
-				}
-			}
 		}//end of for(int i=0;i<trigger256;i++)
 
 		uint32_t sample_hz=get_sample_hz();
@@ -516,23 +321,38 @@ void cpu_run3(){
 			put_iv(IV_SAMPLE);
 		}
 
-		uint8_t iv=peek_iv();
-		if(iv!=IV_NONE){
-			cpu->set_irq_pending();
+		if(nc2k_states.iv_set&(1<<IV_ALARM)){
 			warm_reset_if_clkoff();
 		}
 	}
-	if(pc1000mode_normal() && trigger_x_times_per_s(2)){
-		if (nmiEnable()){
-			cpu->set_nmi_pending();
-		}
-	}
-	if(pc1000mode_emux() && trigger_x_times_per_s(2)){
-		setTime1000emux();
-		if (bus_pc1000->nmiEnable()){
-			cpu->set_nmi_pending();
+
+	if(!clk_off && (nc1020mode||nc2000mode||nc3000mode)){
+		// without FP nc1020 physical dump won't work (include nc1020 and nc1020tw)
+		// pc2000hd.doc says "Lcd Common data FP (72HZ)" , nc2000hd.doc says "P34: Lcd Common data FP (73.8HZ)"
+		// todo: make this part of better lcd driver implementation
+		int trigger_cycles= 0;
+		if(nc1020mode) trigger_cycles= CYCLES_SECOND/72;
+		else if(nc2000mode||nc3000mode) trigger_cycles= CYCLES_SECOND*10/738;
+		else assert(false);
+		
+		int FP_tigger=trigger_every_x_cycle(trigger_cycles);
+		auto &r0c = nc2k_states.r0c_general_status;
+		if(FP_tigger){
+			r0c|=0x01;  //this value is latched, read will clear it
 		}
 	}
 
-	dsp_move(trigger_x_times_per_s(100)*(long long)(DSP_AUDIO_HZ)/100);
+	if(pc1000mode && trigger_x_times_per_s(2)){//kept running after clock off
+		if (nmiEnable()){
+			cpu->set_nmi_pending();
+				//on pc1000mode the nmi is triggered by RTC and it can wake up clk (not 100% confirmed)
+				//references "Real Time Clock value" "RTC wake up system"
+				if(is_clk_off()) {
+					if(debug_level>=1) RATE_LIMIT_LOG(5000,1,"woke by nmi");
+					nc2k_states.woke_by_interrupt=true;
+					set_clk_on();
+				}
+		}
+	}
+	dsp_step(last_cycles, cycles);
 }

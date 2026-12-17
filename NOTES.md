@@ -1,9 +1,34 @@
 # NC2000 + NC3000 (branch `nc3000`)
 
 Fork of [wangyu-/NC2000](https://github.com/wangyu-/NC2000) that adds the
-NC3000's SPCE061A voice coprocessor.  Everything the parent project supports
-(NC2000 / NC2600 / NC1020 / NC1020TW / PC1000 / CC800 / NC3000 shell) is left
-untouched; the 061 lives in `dsp061/` and is wired in through five small hooks.
+NC3000's SPCE061A voice coprocessor.
+
+The local `new_main` tracks `wangyu-/NC2000:new_main`. Merge changes from
+that branch into `nc3000` to retain the NC3000 audio implementation.
+
+### Upstream sync (2026-12-17)
+
+Merged upstream through [321c8ff](https://github.com/wangyu-/NC2000/commit/321c8ffc946ab8afdee56717fcaca11adb69ad45).
+The Windows and CMake builds use the upstream SPDS104A decoder, timers,
+RTC and assembly file manager. NC3000 keeps its 9.65 MHz clock and drives
+the 061 from the actual CPU cycles executed in each slice. The upstream
+target cycle counter carries any overshoot into the next slice.
+
+The NC3000 BIOS reads bit 7 of $1C before scanning the special keys.
+During a scan, preserve the latch and report the key group on bit 5.
+For battery reads, use the upstream detection threshold and BATAB flag.
+A regression here lets the dictionary display a word while ignoring Page Up.
+
+On the test NAND the 32-bit and 64-bit builds each produced two S600
+streams for apple. The first network song ran at 31,958 Hz with no
+underruns in the 16 full seconds measured after startup. Huarongdao
+ran at 63,833 Hz. The file manager listed the root directory, and
+saving and loading the main menu reproduced the same LCD bytes.
+Self-test 9 returned 01 on the nc3000_dl image. Tests used emulated
+audio and the SDL dummy driver. Keep a copy of older save files when
+switching branches. A main-menu save from the December 16 build loaded
+with identical screen data and played the first song after navigation.
+Restoring a song in progress was not tested.
 
 ## Why this branch exists
 
@@ -27,7 +52,7 @@ submodule, no generated firmware blob: the image is loaded at run time.
 | `iv_uart.cpp` | `$3A-$3D` routing: 061 session vs host; `$3B`/`$3C` status bits |
 | `nc2000.cpp` | `RunTimeSlice()` time-base carry + `49152000/CYCLES_SECOND` to the 061 |
 | `headless/` | regression harness (`--press` / `--cmd-at` / `--dump-061` …) |
-| `dsp/` | stub for Lee's unpublished SPDS104A core (NC2000/NC1020 audio) |
+| `dsp_new/` | upstream SPDS104A command interface and audio decoder |
 
 ## Build
 
@@ -158,8 +183,7 @@ fixable in the bridge.
   returned carry in `$03F0`; the same commands exist in the old tree.)
 * 061 firmware loading from the NAND (`/sysdir/升级061.bin`) is not implemented
   yet - for now the 64 KB dump must be supplied via `--dsp-fw` / `NC3_DSP_FW`.
-* NC2000/NC1020/PC1000 audio needs Lee's SPDS104A core, which upstream does not
-  publish; `dsp/dsp.cpp` here is a stub (beeper only).
+* The Windows builds now use the upstream SPDS104A core. NC2000 ROM playback still needs a hardware comparison.
 * NC3000 clock: 9.65 MHz (real device, measured from its own prompt tones).
 * The old tree's remaining port work (self-test menu plumbing, IrDA host bridge,
   `--uart-passthrough`) is still not ported here.
@@ -281,7 +305,7 @@ full NAND at `<roms/nc3000>`:
 | S600 direct feed | `--ms 30000 --hold 120 --press 6500 5 6 --dsp-play <vnt200.bin> --dump-061 out\s600.wav` | 195169 @36790 (old tree 195167, identical after 2 samples) |
 | 061 self-test item 9 | `--ms 33000 --hold 150 --press 4000 5 6 --cmd-at 30000 "call1 04 10" --dump-ram 0x3F0 1 out\r.bin` | `out\r.bin[0] == 01` |
 | boot to prompt | `--ms 15000 --dump-lcd out\lcd.bin` | LCD buffer has non-zero pixels (272 bytes at 15 s) |
-| NC2000 regression | `--nc2000 --rom <roms/nc2000> --ms 3000` | boots, `cycles≈15,360,032`, no 061 activity |
+| NC2000 regression | `--nc2000 --rom <roms/nc2000> --ms 3000` | boots, `cycles≈14,745,600`, no 061 activity |
 
 ### NC3000 audio and decoder wait loop (2026-12-16)
 

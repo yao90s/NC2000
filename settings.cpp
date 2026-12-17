@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string>
 #include "comm.h"
-#include "dsp/dsp.h"
+#include "dsp_new/dsp_cmd.h"
 #include "dsp061_bridge.h"
 #include "iv_uart.h"
 #include "nor.h"
@@ -81,7 +81,6 @@ void process_args(int argc, char *argv[])
 		{"port", required_argument, 0, 1},
 		{"cpu", required_argument, 0, 1},
 		{"loop", required_argument, 0, 1},
-		{"io", required_argument, 0, 1},
 		{"oc", required_argument, 0, 1},
 		{"rtc-speed", required_argument, 0, 1},
 		{"nor-read", required_argument, 0, 1},
@@ -125,8 +124,10 @@ void process_args(int argc, char *argv[])
 		{"lcd-effect", required_argument, 0, 1},
 		{"log-on-key-press", required_argument, 0, 1},
 		{"debug-next-n", required_argument, 0, 1},
+		{"default-next-n", required_argument, 0, 1},
 		{"log-all-dsp-io", no_argument, 0, 1},
 		{"battery-level", required_argument, 0, 1},
+		{"3k-battery-level", required_argument, 0, 1},
 		{"nc1020tw", no_argument, 0, 1},
 		{"patch-nc1020tw-nor", no_argument, 0, 1},
 		{"oops", no_argument, 0, 1},
@@ -139,10 +140,10 @@ void process_args(int argc, char *argv[])
 		{"uart-advance", no_argument, 0, 1},
 		{"uart-timeout", required_argument, 0, 1},
 		{"baud-rate-override", required_argument, 0, 1},
-		{"mi-clear-delay", required_argument, 0, 1},
 		{"spin-wait", no_argument, 0, 1},
 		{"lcd-debug", no_argument, 0, 1},
 		{"sdl-hint-render-driver", required_argument, 0, 1},
+		{"repair-mode", no_argument, 0, 1},
 		{NULL, 0, 0, 0}
 	};
 	string uart_dev_name;
@@ -260,10 +261,6 @@ void process_args(int argc, char *argv[])
 				if (power_save_interval==0){
 					power_save_interval = int_inf;
 				}
-			}
-			else if(strcmp(long_options[option_index].name,"io")==0)
-			{
-				io_version = (IoVersion)stoi(optarg);
 			}
 			else if(strcmp(long_options[option_index].name,"oc")==0)
 			{
@@ -383,11 +380,17 @@ void process_args(int argc, char *argv[])
 			else if (strcmp(long_options[option_index].name,"debug-next-n")==0){
 				enable_dyn_debug_next_n = stoi(optarg);
 			}
+			else if (strcmp(long_options[option_index].name,"default-next-n")==0){
+				enable_dyn_debug_next_n_default = stoi(optarg);
+			}
 			else if (strcmp(long_options[option_index].name,"log-all-dsp-io")==0){
 				log_all_dsp_io = true;
 			}
 			else if (strcmp(long_options[option_index].name,"battery-level")==0){
 				battery_level = stoi(optarg);
+			}
+			else if (strcmp(long_options[option_index].name,"3k-battery-level")==0){
+				battery_level_nc3000 = stoi(optarg);
 			}
 			else if (strcmp(long_options[option_index].name,"oops")==0){
 				enable_oops = true;
@@ -428,9 +431,6 @@ void process_args(int argc, char *argv[])
 				extern int baudrate_override;
 				baudrate_override = stoi(optarg);
 			}
-			else if (strcmp(long_options[option_index].name,"mi-clear-delay")==0){
-				mi_clear_delay_value = stoi(optarg);
-			}
 			else if (strcmp(long_options[option_index].name,"spin-wait")==0){
 				spin_wait = true;
 			}
@@ -440,6 +440,9 @@ void process_args(int argc, char *argv[])
 			else if (strcmp(long_options[option_index].name,"sdl-hint-render-driver")==0){
 				//empty value means don't set SDL_HINT_RENDER_DRIVER
 				render_driver = optarg;
+			}
+			else if (strcmp(long_options[option_index].name,"repair-mode")==0){
+				repair_mode = true;
 			}
 			else
 			{
@@ -458,7 +461,7 @@ void process_args(int argc, char *argv[])
 		timer01_speed_fix = 1.0/oc_factor;
 	}
 
-	set_dsp_log_level(debug_level);
+	dsp_set_log_level(debug_level);
 
 	int mode_cnt=0;
 	mode_cnt+= nc1020mode;

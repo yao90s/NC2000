@@ -1,9 +1,11 @@
 #include "comm.h"
-#include "dsp/dsp.h"
-#include "state.h"
+#include "sound.h"
 #include "dsp061_bridge.h"
-#include <SDL2/SDL.h>
 #include <atomic>
+#include "state.h"
+
+#include <algorithm>
+#include <cmath>
 
 extern nc2k_states_t nc2k_states;
 
@@ -46,9 +48,6 @@ dsp
 ==============
 */
 
-Dsp dsp; //make it non-static for dsp_test
-
-static deque<signed short> sound_stream_dsp_wqx;
 static deque<signed short> sound_stream_dsp_host;
 /*
 static long long last_audio_queue_check_time=0;
@@ -80,7 +79,7 @@ void manipulate_beeper(int a){
         if(sound_stream_beeper.size() > 4096) {//avoid beeper queue too large. 4096 samples =~ 90ms
             break;
         }
-        sound_stream_beeper.push_back(8000*last_beeper.value);
+        sound_stream_beeper.push_back(4000*last_beeper.value);
     }
     if (g_audio_device) SDL_UnlockAudioDevice(g_audio_device);
 
@@ -95,17 +94,10 @@ void beeper_on_io_write(int a){
     manipulate_beeper(a);
 }
 
-void reset_dsp(){
-    dsp.reset();
-}
-void write_data_to_dsp(uint8_t high,uint8_t low){
-    dsp.write(high,low);
-}
-
 /*
  * NC3000: the SPCE061A produces signed 16 bit samples at whatever rate its
- * firmware programmed into TimerA (~32 kHz for S200, ~36.8 kHz for the S600
- * word decoder, ~63.8 kHz for A1600/MS01 music).  They land here and are
+ * firmware programmed into TimerA (~32 kHz for A1600, ~36.8 kHz for the S600
+ * word decoder, ~63.8 kHz for MS01 music).  They land here and are
  * resampled to the 44.1 kHz output device by audio_mix_cb.
  *
  * The queue is deliberately short (a few tens of ms): the firmware polls the
@@ -188,15 +180,23 @@ void write_audio_dump_file(unsigned char *p, int size){
     fwrite(p,size,1,audio_dump_fp);
 }*/
 
-const int dsp_busy_len_wqx = 5000; /* unit: samples */
-const int dsp_drop_len_wqx = 10000;
-const int dsp_drop_len_host = 10000;
+const int dsp_drop_len_host = 2000;  // 250 ms @ 8 kHz
 
+// Host DSP jitter buffer: prebuffer (50 ms) + gentle ±1.5% clock-drift tracking
+// around 90 ms target (matching beeper) + exponential fade-out on drain.
+static constexpr int    kDspPrebufferSamples = 400;  // 50 ms @ 8 kHz
+static constexpr int    kDspTargetSamples    = 720;  // 90 ms @ 8 kHz
+static constexpr double kDspMaxDriftAdjust   = 0.015;
 
 // Linear resampler state for DSP -> output
 static double g_dsp_phase = 0.0;  // in [0,1)
 static float  g_dsp_s0 = 0.0f;    // last DSP sample
 static float  g_dsp_s1 = 0.0f;    // next DSP sample (lookahead)
+static bool   g_dsp_buffering = true;
+static int    g_dsp_idle_cbs = 0;
+static int    g_dsp_pushed_since_cb = 0;
+static int    g_debug_dsp_dropped_since_cb = 0;
+static double g_dsp_rate_scale = 1.0;
 
 static const double g_dsp_ratio = (double)DSP_AUDIO_HZ / (double)BEEPER_AUDIO_HZ;
 
@@ -206,59 +206,28 @@ static inline Sint16 clamp_s16(int x) {
     return (Sint16)x;
 }
 
-void dsp_call_back(unsigned char* p, int len) {
-	if (enable_debug_dsp) {
-        static int cnt = 0;
-        cnt++;
-        if (cnt % 1000 == 0) {
-            std::printf("dsp fifo_len_wqx=%d, fifo_len_host=%d\n", (int)sound_stream_dsp_wqx.size(), (int)sound_stream_dsp_host.size());
-        }
-        if(sound_stream_dsp_host.size() ==0) {
-            printf("audio queue drain!!! fifo_len_wqx=%d \n", (int)sound_stream_dsp_wqx.size());
-        }
+void sound_push_dsp_samples(const int16_t* samples, int count) {
+    if (count <= 0) return;
+
+    if (g_audio_device) SDL_LockAudioDevice(g_audio_device);
+    if (enable_debug_dsp && sound_stream_dsp_host.empty()) {
+        std::printf("[audio] host dsp queue drained\n");
     }
-
-    const Sint16* in = (const Sint16*)p;
-    const int samples = len / 2;
-
-    for (int i = 0; i < samples; ++i) {
-        //if this is too small, then dic's repeat prounce will be cut off
-        //if this is too large, then sound will not be stopped immediately
-        //(if wqx program doesn't respect dsp busy, then this is last resort to stop queueing)
-        if (sound_stream_dsp_wqx.size() >= dsp_drop_len_wqx) {
-            if (enable_debug_dsp) {
-                std::printf("audio queue dropping (dsp fifo = %d)\n", (int)sound_stream_dsp_wqx.size());
-            }
+    int pushed = 0;
+    int debug_dsp_dropped = 0;
+    for (int i = 0; i < count; ++i) {
+        if ((int)sound_stream_dsp_host.size() >= dsp_drop_len_host) {
+            debug_dsp_dropped += (count - i);
             break;
         }
-        sound_stream_dsp_wqx.push_back(in[i]);
+        sound_stream_dsp_host.push_back(samples[i]);
+        ++pushed;
     }
-}
-
-//this function simulates the consumption speed of wqx dsp
-//so that wqx will not feel the glitch of host's sound card processing speed
-void dsp_move(int len /*unit sample*/){
-    if (len <= 0 || sound_stream_dsp_wqx.empty()) return;
-    if (g_audio_device) SDL_LockAudioDevice(g_audio_device);
-    for(int i=0;i<len;i++){
-        if(sound_stream_dsp_wqx.empty()) break;
-        if(sound_stream_dsp_host.size() < dsp_drop_len_host) {
-            sound_stream_dsp_host.push_back(sound_stream_dsp_wqx.front());
-        }else {
-            //cannot break here, need to pop sound_stream_dsp_wqx
-        }
-        sound_stream_dsp_wqx.pop_front();
+    g_dsp_pushed_since_cb += pushed;
+    if (enable_debug_dsp) {
+        g_debug_dsp_dropped_since_cb += debug_dsp_dropped;
     }
     if (g_audio_device) SDL_UnlockAudioDevice(g_audio_device);
-}
-
-// this value is tricky:
-// if too small sdl will pop because queue too small
-// if too large, then too many queued and sound cannot be stopped immediately.
-// (some wqx program respect dsp busy, some doesn't)
-bool sound_busy() {
-	const int fifo_len = (int)sound_stream_dsp_wqx.size();
-    return fifo_len > dsp_busy_len_wqx;
 }
 
 // Single audio mixing callback: pulls beeper (44100 Hz) and DSP (8 kHz), resamples DSP, mixes, clamps.
@@ -352,6 +321,37 @@ static void audio_mix_cb(void* userdata, Uint8* stream, int len_bytes) {
         }
     }
 
+
+
+    // Update adaptive DSP resample scale once per callback based on host queue level.
+    const int q = (int)sound_stream_dsp_host.size();
+    const int pushed = g_dsp_pushed_since_cb;
+    const int debug_dsp_dropped = g_debug_dsp_dropped_since_cb;
+    g_dsp_pushed_since_cb = 0;
+    g_debug_dsp_dropped_since_cb = 0;
+    if (pushed > 0) {
+        g_dsp_idle_cbs = 0;
+    } else if (g_dsp_idle_cbs < 100) {
+        ++g_dsp_idle_cbs;
+    }
+    const bool producer_active = (pushed > 0 || g_dsp_idle_cbs < 2);
+
+    if (g_dsp_buffering) {
+        if (q >= kDspPrebufferSamples || (q > 0 && !producer_active)) {
+            g_dsp_buffering = false;
+            g_dsp_rate_scale = 1.0;
+        }
+    } else {
+        double target_scale = 1.0;
+        if (producer_active) {
+            double err = (double)(q - kDspTargetSamples) / (double)kDspTargetSamples;
+            target_scale = 1.0 + std::max(-kDspMaxDriftAdjust, std::min(kDspMaxDriftAdjust, err * kDspMaxDriftAdjust));
+        }
+        g_dsp_rate_scale += (target_scale - g_dsp_rate_scale) * 0.2;
+    }
+
+    const double dsp_ratio_adjusted = g_dsp_ratio * g_dsp_rate_scale;
+
     for (int i = 0; i < frames; ++i) {
         // 1) Beeper @ output rate (44100 Hz)
         int beeper_sample = 0;
@@ -367,45 +367,62 @@ static void audio_mix_cb(void* userdata, Uint8* stream, int len_bytes) {
 		}
 
         // 2) DSP resample 8000 -> 44100 using linear interpolation with phase in [0,1)
-        // Advance fractional position
-        double dsp_ratio_adjusted=g_dsp_ratio;
-        /*if(fast_forward && fast_forward_limit!=0){
-            dsp_ratio_adjusted= dsp_ratio_adjusted*fast_forward_limit;
-        }else if(speed_multiplier!=1.0){
-            dsp_ratio_adjusted= dsp_ratio_adjusted*speed_multiplier;
-        }*/
-        g_dsp_phase += dsp_ratio_adjusted;
-        // When phase crosses 1.0, we step to next DSP sample(s)
-        while (g_dsp_phase >= 1.0) {
-            g_dsp_phase -= 1.0;
-            // shift look-back/forward window
-            g_dsp_s0 = g_dsp_s1;
-            if (!sound_stream_dsp_host.empty()) {
-                g_dsp_s1 = (float)sound_stream_dsp_host.front();
-                sound_stream_dsp_host.pop_front();
-            } else {
-                // If no new DSP sample
-                g_dsp_s1 = 0;
+        float dsp_f = 0.0f;
+        if (!g_dsp_buffering) {
+            g_dsp_phase += dsp_ratio_adjusted;
+            while (g_dsp_phase >= 1.0) {
+                g_dsp_phase -= 1.0;
+                g_dsp_s0 = g_dsp_s1;
+                if (!sound_stream_dsp_host.empty()) {
+                    g_dsp_s1 = (float)sound_stream_dsp_host.front();
+                    sound_stream_dsp_host.pop_front();
+                } else {
+                    // Exponential decay to zero on drain to avoid hard-step clicks
+                    g_dsp_s1 *= 0.92f;
+                    if (std::fabs(g_dsp_s0) < 1.0f && std::fabs(g_dsp_s1) < 1.0f) {
+                        g_dsp_s0 = 0.0f;
+                        g_dsp_s1 = 0.0f;
+                        g_dsp_phase = 0.0;
+                        g_dsp_buffering = true;
+                        g_dsp_rate_scale = 1.0;
+                        break;
+                    }
+                }
+            }
+            if (!g_dsp_buffering) {
+                dsp_f = g_dsp_s0 + (g_dsp_s1 - g_dsp_s0) * (float)g_dsp_phase;
             }
         }
-        // Interpolate between s0 and s1
-        float dsp_f = g_dsp_s0 + (g_dsp_s1 - g_dsp_s0) * (float)g_dsp_phase;
 
-        //dsp_f=filter2(dsp_f);
-
-        // 3) SPCE061A stream (NC3000), same linear interpolation
-        int d061_sample = next_061_sample(g_061_ratio);
-
-        // 4) Mix and clamp (you can add per-stream gains here if needed)
-        int mixed = (int)(beeper_sample * beeper_volume + dsp_f * speaker_volume) + d061_sample;
+        // 3) Mix and clamp (you can add per-stream gains here if needed)
+        int mixed = (int)(beeper_sample * beeper_volume + dsp_f * speaker_volume);
+        if (nc3000mode) mixed += next_061_sample(g_061_ratio);
         out[i] = clamp_s16(mixed);
+    }
+
+    if (enable_debug_dsp) {
+        static int debug_dsp_cbs = 0;
+        static int debug_dsp_pushed_sum = 0;
+        static int debug_dsp_dropped_sum = 0;
+        debug_dsp_pushed_sum += pushed;
+        debug_dsp_dropped_sum += debug_dsp_dropped;
+        if (++debug_dsp_cbs >= 10) {
+            if (debug_dsp_pushed_sum > 0 || debug_dsp_dropped_sum > 0 || q > 0) {
+                double elapsed_s = (debug_dsp_cbs * frames) / (double)BEEPER_AUDIO_HZ;
+                std::printf("[audio] q=%d in=%.0fHz drop=%d scale=%.3f (out=%.0fHz) spd=%.2f oc=%.2f\n",
+                            q, (debug_dsp_pushed_sum + debug_dsp_dropped_sum) / elapsed_s,
+                            debug_dsp_dropped_sum, g_dsp_rate_scale,
+                            DSP_AUDIO_HZ * g_dsp_rate_scale, speed_multiplier, oc_factor);
+            }
+            debug_dsp_cbs = 0;
+            debug_dsp_pushed_sum = 0;
+            debug_dsp_dropped_sum = 0;
+        }
     }
 }
 
 // Initialize one device with a callback, no SDL_mixer required.
 void init_audio() {
-    dsp.callback = dsp_call_back;
-
     SDL_AudioSpec desired_spec = {};
     desired_spec.freq = (int)BEEPER_AUDIO_HZ;   // Pick beeper rate to avoid resampling it
     desired_spec.format = AUDIO_S16LSB;
@@ -418,6 +435,11 @@ void init_audio() {
     g_dsp_phase = 0.0;
     g_dsp_s0 = 0.0f;
     g_dsp_s1 = 0.0f;
+    g_dsp_buffering = true;
+    g_dsp_idle_cbs = 0;
+    g_dsp_pushed_since_cb = 0;
+    g_debug_dsp_dropped_since_cb = 0;
+    g_dsp_rate_scale = 1.0;
 
     if(g_audio_device){
         //if previous audio device is not correctly shutdhown.
