@@ -85,7 +85,7 @@ $cSources = @(
     'dsp061/nc3000_dsp.c',
     'dsp061/unsp_jit_x64.c'
 )
-$cFlags = @('-std=c99', '-O2', '-w', "-I$root\dsp061", "-I$root") + $osFlags
+$cFlags = @('-std=c99', '-O2', '-Werror=array-bounds', "-I$root\dsp061", "-I$root") + $osFlags
 
 New-Item -ItemType Directory -Force -Path $objDir | Out-Null
 $newestDspHeader = Get-ChildItem -LiteralPath (Join-Path $root 'dsp061') -Filter '*.h' -File |

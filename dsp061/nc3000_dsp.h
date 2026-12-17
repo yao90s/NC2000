@@ -14,7 +14,7 @@
  *   end              0xAA 0x02 (no ack)     $FA83
  *   end   with ack   0xAA 0x03 -> 0xAA 0x00 $FA98
  *   start decoder    0x99 <param>           $FAE3   (bank0B: $9AC1)
- *   volume           0x44 <0..max>          $FAEE   (max = RAM 0x0A98)
+ *   volume           0x44 <0..max>          $FAEE   (max = 6502 RAM[$0A98])
  *   speed            0x55 <table[i]>        $FB01   (table 06 09 0C 0F 12)
  *   stream block     0x33 + 15 bytes        $FC7D   (STREAM_CMD2)
  *   stream packet    0x22 + len + payload   $FCB6   (STREAM_CMD1)
@@ -110,7 +110,7 @@ int  n3_sleep(nc3000_link_t *l);                    /* 0xAA 0x01           */
 int  n3_end(nc3000_link_t *l);                      /* 0xAA 0x02           */
 int  n3_end_ack(nc3000_link_t *l);                  /* 0xAA 0x03 + ack     */
 int  n3_start(nc3000_link_t *l, uint8_t param);     /* 0x99 <param>        */
-int  n3_volume(nc3000_link_t *l, uint8_t level);    /* 0x44 <level>        */
+int  n3_volume(nc3000_link_t *l, uint8_t level);    /* 0x44 <level>, capped at 15 */
 int  n3_speed(nc3000_link_t *l, uint8_t idx);       /* 0x55 <table[idx]>   */
 int  n3_tts_header(nc3000_link_t *l, uint8_t count);/* 0x11 0x01 <count>   */
 int  n3_tts_record(nc3000_link_t *l, uint8_t r3, uint8_t cnt, uint8_t r4);

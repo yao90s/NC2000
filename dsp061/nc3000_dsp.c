@@ -493,12 +493,12 @@ int n3_start(nc3000_link_t *l, uint8_t param)
     return send2(l, 0x99, param);
 }
 
-/* $FAEE: 0x44 <min(level, RAM[0x0A98])>. */
+/* $FAEE applies the 6502's volume cap at $0A98 before sending. Direct
+ * playback bypasses the host ROM, so limit the index to the 061's
+ * 16-entry gain table (283D firmware, $C6B2). */
 int n3_volume(nc3000_link_t *l, uint8_t level)
 {
-    uint16_t max = l->m->cpu.ram[0x0A98];
-    if (max && level > max)
-        level = (uint8_t)max;
+    if (level > 15) level = 15;
     return send2(l, 0x44, level);
 }
 
