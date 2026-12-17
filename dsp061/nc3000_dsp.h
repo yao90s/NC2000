@@ -61,6 +61,11 @@ typedef struct {
      * turn speech into noise.  Standalone tools leave this 0. */
     uint32_t audio_off;
 
+    /* Only valid for the immutable 283D ROM identified at link setup. */
+    const uint16_t *rom_283d;
+    int fast_wait;
+    uint64_t wait_skipped;       /* instructions accounted for without dispatch */
+
     /* diagnostics */
     uint32_t sent, recvd, timeouts;
     uint8_t  hist[4];           /* last bytes sent */

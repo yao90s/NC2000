@@ -16,10 +16,26 @@ static void rx_cb(void *ctx, uint8_t byte)
     l->rx[l->rx_head++ % N3_RXQ] = byte;
 }
 
+/* Fingerprint the entire mapped ROM in word order, including the loop and
+ * its callees. The version field alone is not enough for patched images. */
+static int is_283d(const unsp_t *cpu)
+{
+    uint32_t hash = 2166136261u;
+    if (!cpu->rom || cpu->rom_base != 0x8200 || cpu->rom_end != 0x10000 ||
+        cpu->rom[4] != 0x283d)
+        return 0;
+    for (uint32_t i = 0; i < cpu->rom_end - cpu->rom_base; ++i)
+        hash = (hash ^ cpu->rom[i]) * 16777619u;
+    return hash == 0x590c72a7u;
+}
+
 void n3_init(nc3000_link_t *l, spce_t *m, uint32_t gap)
 {
+    const char *fast = getenv("NC3_FAST_WAIT");
     memset(l, 0, sizeof *l);
     l->m = m;
+    if (is_283d(&m->cpu)) l->rom_283d = m->cpu.rom;
+    l->fast_wait = !fast || strcmp(fast, "0") != 0;
     l->gap = gap ? gap : 40;
     l->fire_every = 1538;               /* instructions per output sample */
     m->uart_tx = rx_cb;
@@ -192,6 +208,57 @@ static uint32_t jit_check_run(nc3000_link_t *l, uint32_t steps)
     return done;
 }
 
+/* 283D $8232: feed watchdog, dispatch an empty command queue ($CE0D,
+ * $CDB3), check the decoder task ($C5E5, $C657), jump back. Only this path
+ * takes 27 steps. No host byte or host DAC tick can arrive inside a slice.
+ * Execute the first lap normally: the register results and four stack words
+ * are then identical on every repeat. The watchdog timestamp moves with the
+ * CPU cycle count. Peripherals, in contrast, advance once per instruction. */
+static uint32_t run_decoder_wait(nc3000_link_t *l, uint32_t budget)
+{
+    enum { LAP = 27 };
+    spce_t *m = l->m;
+    unsp_t *cpu = &m->cpu;
+    /* Leave four stack slots above the command pointers. $CE11 requires
+     * bit 10 clear, $C5E9 bit 11 clear, $C658 bit 4 set and $C65C bit 8
+     * clear. An empty firmware queue alone does not rule out a UART IRQ. */
+    const uint16_t mode = cpu->ram[0x04ce];  /* 1 A1600, 3 MS01, 4 S600 */
+    if (budget < 2 * LAP || cpu->int_depth || cpu->in_irq || cpu->in_fiq ||
+        cpu->r[0] < 0x0768 || cpu->r[0] >= 0x0800 ||
+        (mode != 1 && mode != 3 && mode != 4) || (cpu->ram[0] & 0x0d10) != 0x0010 ||
+        cpu->ram[0x0763] != cpu->ram[0x0764] ||
+        m->uart_rx_head != m->uart_rx_tail)
+        return 0;
+
+    /* Only Timer A can interrupt. Both timers count at half rate. Stop
+     * before overflow, leaving the triggering instruction to the interpreter.
+     * Limit batches to one 1 kHz period so spce_tick can handle all carries. */
+    if (m->int_ctrl != 0x2000 || m->timer_a_ctrl != 0x30 ||
+        m->timer_b_ctrl != 0 || m->cpu_div != 1 || m->fosc != 49152000u)
+        return 0;
+    uint32_t limit = (0x10000u - m->timer_a_count) * 2 - 1 - (m->timer_frac >> 15);
+    if (budget > limit) budget = limit;
+    if (budget > 48000u) budget = 48000u;
+    uint32_t laps = budget / LAP;
+    if (laps < 2) return 0;
+
+    uint32_t start = cpu->cicount;
+    for (unsigned i = 0; i < LAP; ++i) {
+        step_pre(l);
+        unsp_step(cpu);
+        step_post(l);
+    }
+    if (cpu->r[7] != 0x8232) return LAP;
+    uint32_t cycles = (cpu->cicount - start) * (laps - 1);
+    uint32_t skipped = LAP * (laps - 1);
+    cpu->cicount += cycles;
+    m->watchdog_reload += cycles;
+    spce_tick(m, skipped);
+    l->steps += skipped;
+    l->wait_skipped += skipped;
+    return LAP + skipped;
+}
+
 void n3_run_steps(nc3000_link_t *l, uint32_t steps)
 {
     uint32_t done = 0, i;
@@ -212,10 +279,23 @@ void n3_run_steps(nc3000_link_t *l, uint32_t steps)
         }
         return;
     }
-    for (i = done; i < steps; i++) {
+    unsp_t *cpu = &l->m->cpu;
+    int fast = l->fast_wait && l->rom_283d && cpu->rom == l->rom_283d &&
+               l->audio_off && l->tick_div <= 1 && !g_jit && !unsp_hist_enabled &&
+               !cpu->win && !cpu->trace && !cpu->rd_trace && !cpu->wr_trace &&
+               !l->m->io_trace && cpu->io == &l->m->io && cpu->ld_sets_flags;
+    for (i = done; i < steps;) {
+        if (fast && cpu->r[7] == 0x8232) {
+            uint32_t ran = run_decoder_wait(l, steps - i);
+            if (ran) {
+                i += ran;
+                continue;
+            }
+        }
         step_pre(l);
-        unsp_step(&l->m->cpu);
+        unsp_step(cpu);
         step_post(l);
+        ++i;
     }
 }
 

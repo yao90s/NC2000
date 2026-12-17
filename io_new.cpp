@@ -375,10 +375,17 @@ int io_v2_read(int address) {
         }
         if(address==0x0e && nc3000mode){
             /* port 3 bit4 = SPCE061A ready/busy (1 = busy):
-             * the firmware does `LDA $0e / AND #$10 / BNE cannot_send` */
+             * the firmware does `LDA $0e / AND #$10 / BNE cannot_send`.
+             * NC3_DSP_POLARITY=1 inverts the meaning (1 = ready) as an
+             * experiment switch when comparing against another DSP model. */
+            static int polarity = -1;
+            if(polarity < 0) polarity = getenv("NC3_DSP_POLARITY") ? 1 : 0;
             uint8_t v = ioReg[address];
-            if(!nc3_dsp_ready()) v |= 0x10; else v &= ~0x10;
-            if(getenv("NC3_DBG_IO")) { static int n=0; if(n++<40){ printf("[0e] rd %02X\n", v); fflush(stdout);} }
+            int ready = nc3_dsp_ready();
+            if(polarity) ready = !ready;
+            if(!ready) v |= 0x10; else v &= ~0x10;
+            static const bool trace_io = getenv("NC3_DBG_IO") != nullptr;
+            if(trace_io) { static int n=0; if(n++<40){ printf("[0e] rd %02X\n", v); fflush(stdout);} }
             return v;
         }
     } 
@@ -480,7 +487,8 @@ void write_0x3e_0x3f_patchtable_helper(int address,int value){
     }
 }
 void io_v2_write(int address, int value) {
-    if(getenv("NC3_DBG_IO") && address>=0x3a && address<=0x3d){
+    static const bool trace_io = getenv("NC3_DBG_IO") != nullptr;
+    if(trace_io && address>=0x3a && address<=0x3d){
         static int dbg_n=0;
         if(dbg_n++ < 4000){ printf("[io3] %02x=%02X bk=%d TMR=%02X\n", address, value, (int)nc2k_states.bk, (unsigned)nc2k_states.TMR); fflush(stdout); }
     }
@@ -516,7 +524,21 @@ void io_v2_write(int address, int value) {
              * restart too (self-test item 9 depends on it). */
             uint8_t old = (uint8_t)ioReg[address];
             ioReg[address] = (uint8_t)(value & ~0x10);
-            if(!(old & 0x08) && (value & 0x08)) nc3_dsp_boot();
+            if(getenv("NC3_TRACE_F97C") && (cpu->PC==0xF972 || cpu->PC==0xF97C)) {
+                printf("[f97c] t=%llums pc=%04X val=%02X bs=%02X roa=%02X ircr=%02X sp=%02X stack:",
+                       (unsigned long long)(nc2k_states.cycles/(uint64_t)CYCLES_MS),
+                       (unsigned)cpu->PC, (unsigned)value,
+                       nc2k_states.ram_io[0x00], nc2k_states.ram_io[0x0a],
+                       nc2k_states.IRCR, cpu->SP);
+                for(int a=(int)cpu->SP; a<0x100 && a<(int)cpu->SP+14; a++)
+                    printf(" %02X", (unsigned)Peek16((uint16_t)(0x0100+a)));
+                printf("\n");
+                fflush(stdout);
+            }
+            if(!(old & 0x08) && (value & 0x08)) {
+                nc3_dsp_boot();
+                nc3_dsp_session_begin();   /* /RESET also hands the shared UART to the 061 */
+            }
             return;
         }
     }
@@ -645,6 +667,7 @@ void io_v2_write(int address, int value) {
                 }
             }
             ioReg[0x3f]=value;
+            if (index == 0x04) return; // TR_ms is read-only.
             if(index<7){
                 //drop invalid value
                 if((signed char)rtc_reg[0x0b]<0) return;

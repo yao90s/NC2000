@@ -9,6 +9,13 @@
 uint8_t lcd_buf[SCREEN_WIDTH * SCREEN_HEIGHT / 8*2];
 
 unsigned char *lcd_effect_buffer = nullptr; //cannot be preallocated, because size is from options
+static SDL_Texture *lcd_texture = nullptr;
+
+bool init_lcd_texture(SDL_Renderer *renderer) {
+    lcd_texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888,
+        SDL_TEXTUREACCESS_STREAMING, SCREEN_WIDTH * total_size, SCREEN_HEIGHT * total_size);
+    return lcd_texture != nullptr;
+}
 
 inline void handle_pixel(int u,int v,const unsigned char * color_arr[], int idx){
     //todo: inefficient, change to for each lcd tile use SDL_RenderCopy
@@ -25,14 +32,13 @@ inline void handle_pixel(int u,int v,const unsigned char * color_arr[], int idx)
           delta/=lcd_effect_charge_b;
           if(delta==0) delta++;
           p[u][v][i]-=delta;
-        }if(color_arr[idx][i]>p[u][v][i]){
+        } else if(color_arr[idx][i]>p[u][v][i]){
           //voltage reducing
           unsigned int delta=color_arr[idx][i]-p[u][v][i];
           delta*=lcd_effect_discharge_a;
           delta/=lcd_effect_discharge_b;
           if(delta==0) delta++;
           p[u][v][i]+=delta;
-        }else{
         }
       }
     }
@@ -69,10 +75,7 @@ void Render(u64_t tick) {
     std::cout << "Failed to copy buffer renderer." << std::endl;
   }
   
-  SDL_Texture *texture;
   static SDL_Rect source = { 0, 0, SCREEN_WIDTH*total_size, SCREEN_HEIGHT*total_size };
-  unsigned char* bytes = nullptr;
-  int pitch = 0;
   bool do_SDL_refresh = (tick/LCD_OUTER_REFRESH_INTERVAL != last_outer_render_tick/LCD_OUTER_REFRESH_INTERVAL);
 
   if(do_SDL_refresh){
@@ -83,10 +86,6 @@ void Render(u64_t tick) {
     lcdview->paint(renderer, true, lcd_on&&!console_on);
 
     SDL_RenderSetLogicalSize(renderer, (SCREEN_WIDTH +LEFT_GAP +RIGHT_GAP-1) * lcd_scale *total_size+ (LEFT_GAP_EXTRA+RIGHT_GAP_EXTRA)*lcd_scale, SCREEN_HEIGHT * lcd_scale *total_size);
-    //SDL_RenderClear(renderer);
-    texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA8888,
-    SDL_TEXTUREACCESS_STREAMING, SCREEN_WIDTH*total_size, SCREEN_HEIGHT*total_size);
-    SDL_LockTexture(texture, &source, reinterpret_cast<void**>(&bytes), &pitch);
   }
   
   static const unsigned char colors[4]={245,180,105,0};
@@ -194,9 +193,22 @@ void Render(u64_t tick) {
     }
   }
   if(!do_SDL_refresh) return;
-  memcpy(bytes,lcd_effect_buffer,SCREEN_HEIGHT*total_size* SCREEN_WIDTH*total_size * 4);
+  void *pixels = nullptr;
+  int pitch = 0;
+  if (SDL_LockTexture(lcd_texture, nullptr, &pixels, &pitch) < 0) {
+    return;
+  }
+  const int row_bytes = source.w * 4;
+  auto *dest = static_cast<unsigned char *>(pixels);
+  if (pitch == row_bytes) {
+    memcpy(dest, lcd_effect_buffer, row_bytes * source.h);
+  } else {
+    for (int row = 0; row < source.h; ++row) {
+      memcpy(dest + row * pitch, lcd_effect_buffer + row * row_bytes, row_bytes);
+    }
+  }
 
-  SDL_UnlockTexture(texture);
+  SDL_UnlockTexture(lcd_texture);
 
     static SDL_Rect destination =
     { LEFT_GAP* lcd_scale *total_size + LEFT_GAP_EXTRA*lcd_scale, 0, SCREEN_WIDTH* lcd_scale *total_size, SCREEN_HEIGHT * lcd_scale *total_size };
@@ -204,9 +216,8 @@ void Render(u64_t tick) {
   static SDL_Rect source2 = { 1*total_size, 0, (SCREEN_WIDTH-1)*total_size, SCREEN_HEIGHT*total_size };
   static SDL_Rect destination2 =
     { LEFT_GAP* lcd_scale *total_size + LEFT_GAP_EXTRA*lcd_scale, 0, (SCREEN_WIDTH -1)* lcd_scale *total_size, SCREEN_HEIGHT * lcd_scale *total_size };
-  if(console_on) SDL_RenderCopy(renderer, texture, &source, &destination);
-  else SDL_RenderCopy(renderer, texture, &source2, &destination2);
+  if(console_on) SDL_RenderCopy(renderer, lcd_texture, &source, &destination);
+  else SDL_RenderCopy(renderer, lcd_texture, &source2, &destination2);
 
   SDL_RenderPresent(renderer);
-  SDL_DestroyTexture(texture);
 }

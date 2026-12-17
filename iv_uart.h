@@ -38,6 +38,10 @@ void write_rcr1(uint8_t value);
 uint8_t read_3a();
 void write_3a(uint8_t value);
 
+/* NC3000: a /RESET pulse on $0E bit3 starts a 061 session, i.e. hands the
+ * shared UART to the voice link until 0xAA 0x01 / 5 s idle (see iv_uart.cpp). */
+void nc3_dsp_session_begin(void);
+
 uint8_t read_3b();
 void write_3b(uint8_t value);
 

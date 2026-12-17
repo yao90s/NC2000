@@ -255,19 +255,6 @@ void spce_uart_rx(spce_t *m, uint8_t byte)
         unsp_interrupt(&m->cpu, 3 + 7);
 }
 
-/* The UART interrupt is level-driven: as long as RxRDY is set and RxIntEn is
- * on, _IRQ7 keeps being requested until the handler reads P_UART_Data.  That is
- * why a byte already sitting in the FIFO is still delivered when the firmware
- * only enables the interrupt later (which is exactly what 061.dat does: it
- * injects nothing, runs its UART init, then waits for 0x0ABB).  Call this from
- * the host's instruction loop. */
-void spce_poll_irq(spce_t *m)
-{
-    if (m->uart_rx_head != m->uart_rx_tail &&
-        (m->uart_cmd1 & 0x0080u) && m->cpu.enable_irq)
-        unsp_interrupt(&m->cpu, 3 + 7);        /* _IRQ7 */
-}
-
 void spce_set_io_a(spce_t *m, uint16_t levels)
 {
     m->port_a_ext = levels;
@@ -323,93 +310,76 @@ static uint32_t src_step(const struct clock_sel *s, uint32_t fosc, uint32_t cpu_
     return (uint32_t)((((uint64_t)num << 20) * cpu_div) / fosc >> 4);
 }
 
-/* src_step() 只依赖 (源选择, fosc, cpu_div)，而这三者极少变（TimerA 在放音的
- * 整段时间里都是同一个配置）。不缓存的话 spce_tick() 每条指令都要做 1~2 次
- * **64 位除法**（实测这是 061 每步开销的大头：TimerA 一直开着）。这里按
- * (fosc, div) 缓存整张表，配置一变就整表重算 —— 仍然是纯函数，语义不变。
- * 缓存是全局的，但 src_step() 与具体实例无关，所以多实例共用同一张表也是对的。 */
-static uint32_t s_step_a[8], s_step_b[8], s_step_c[8];
-static uint32_t s_step_fosc, s_step_div;
-static int      s_step_valid;
-
-static void step_cache_sync(uint32_t fosc, uint32_t div)
+/* Cache the two resolved rates on each device. Hosts can set fosc and the
+ * timer registers directly, so include all clock inputs in the cache key. */
+static void timer_clock_update(spce_t *m, uint32_t select)
 {
-    int i;
-    if (s_step_valid && s_step_fosc == fosc && s_step_div == div) return;
-    s_step_fosc = fosc;
-    s_step_div = div;
-    s_step_valid = 1;
-    for (i = 0; i < 8; i++) {
-        s_step_a[i] = src_step(&src_a[i], fosc, div);
-        s_step_b[i] = src_step(&src_b[i], fosc, div);
-        s_step_c[i] = src_step(&src_c[i], fosc, div);
+    const uint32_t div = m->cpu_div ? m->cpu_div : 1;
+    const uint32_t a = select & 7u;
+    const uint32_t b = (select >> 3) & 7u;
+    const uint32_t c = select >> 6;
+    uint32_t step_a = src_step(&src_a[a], m->fosc, div);
+
+    /* Timer A ANDs its sources. B=6 passes A through. */
+    if (b != 6u) {
+        uint32_t step_b = src_step(&src_b[b], m->fosc, div);
+        if (step_b && step_b < step_a)
+            step_a = step_b;
     }
+    m->timer_a_step = step_a;
+    m->timer_b_step = src_step(&src_c[c], m->fosc, div);
+    m->timer_clock_select = select;
+    m->timer_clock_fosc = m->fosc;
+    m->timer_clock_div = m->cpu_div;
 }
 
 void spce_tick(spce_t *m, uint32_t cycles)
 {
-    uint32_t div = m->cpu_div ? m->cpu_div : 1;
-    uint32_t step, ticks;
+    const uint32_t select = (m->timer_a_ctrl & 0x3fu) | ((m->timer_b_ctrl & 7u) << 6);
+    const uint32_t fosc = m->fosc;
+    const uint32_t div = m->cpu_div;
+    if (m->timer_clock_select != select || m->timer_clock_fosc != m->fosc ||
+        m->timer_clock_div != m->cpu_div)
+        timer_clock_update(m, select);
+    uint32_t step_b = m->timer_b_step;
 
-    step_cache_sync(m->fosc, div);
-
-    /* Timer A: source A AND source B.  Source A = 110 (constant 0) stops it;
-     * source B = 110 is "constant 1" and simply passes source A through.  If
-     * source B is a real clock we conservatively use the slower of the two.
-     * The 16-bit counter counts up from the preload value and overflows to
-     * 0x10000 (guide section 6.1). */
-    if ((m->timer_a_ctrl & 7u) != 6u) {
-        step = s_step_a[m->timer_a_ctrl & 7u];
-        if (((m->timer_a_ctrl >> 3) & 7u) != 6u) {
-            uint32_t b = s_step_b[(m->timer_a_ctrl >> 3) & 7u];
-            if (b && b < step)
-                step = b;
-        }
-        m->timer_frac += cycles * step;
-        ticks = m->timer_frac >> 16;
-        m->timer_frac &= 0xFFFFu;
+    /* Timers count up from the preload and overflow past 0xffff. */
+    if ((select & 7u) != 6u) {
+        uint32_t frac = m->timer_frac + cycles * m->timer_a_step;
+        uint32_t ticks = frac >> 16;
+        m->timer_frac = frac & 0xffffu;
         if (ticks) {
-            uint32_t count = m->timer_a_count;
-            /* the counter counts up and overflows past 0xFFFF, so the ticks
-             * remaining are 0x10000 - count (NOT data - count) */
-            uint32_t period = 0x10000u - (count & 0xFFFFu);
-            if (ticks >= period) {
-                ticks -= period;
-                m->timer_a_count = (uint16_t)(m->timer_a_data + ticks);
+            uint32_t count = m->timer_a_count + ticks;
+            if (count > 0xffffu) {
+                m->timer_a_count = (uint16_t)(m->timer_a_data + count);
                 m->int_flags |= INT_FIQ_TMA | INT_IRQ1_TMA;
                 if (m->int_ctrl & INT_FIQ_TMA)
                     unsp_interrupt(&m->cpu, 1);            /* FIQ  */
                 else if (m->int_ctrl & INT_IRQ1_TMA)
                     unsp_interrupt(&m->cpu, 3 + 1);        /* IRQ1 */
             } else {
-                /* The counter counts UP from the preload value and overflows
-                 * past 0xFFFF (see the period computation above), so the
-                 * non-overflow case has to *add* the elapsed ticks.  Subtracting
-                 * them made TimerA count down: the preload never came back, the
-                 * remaining "period" grew without bound and the audio FIQ fired
-                 * only a handful of times per million instructions. */
-                m->timer_a_count = (uint16_t)(count + ticks);
+                m->timer_a_count = (uint16_t)count;
             }
         }
     }
 
-    /* Timer B: single source C. */
-    if ((m->timer_b_ctrl & 7u) != 6u) {
-        step = s_step_c[m->timer_b_ctrl & 7u];
-        m->timer_frac_b += cycles * step;
-        ticks = m->timer_frac_b >> 16;
-        m->timer_frac_b &= 0xFFFFu;
+    /* An interrupt stack write can touch I/O before Timer B advances. */
+    const uint32_t source_b = m->timer_b_ctrl & 7u;
+    if (source_b != 6u) {
+        if (source_b != (select >> 6))
+            step_b = src_step(&src_c[source_b], fosc, div ? div : 1);
+        uint32_t frac = m->timer_frac_b + cycles * step_b;
+        uint32_t ticks = frac >> 16;
+        m->timer_frac_b = frac & 0xffffu;
         if (ticks) {
-            uint32_t count = m->timer_b_count;
-            uint32_t period = 0x10000u - (count & 0xFFFFu);
-            if (ticks >= period) {
-                ticks -= period;
-                m->timer_b_count = (uint16_t)(m->timer_b_data + ticks);
+            uint32_t count = m->timer_b_count + ticks;
+            if (count > 0xffffu) {
+                m->timer_b_count = (uint16_t)(m->timer_b_data + count);
                 m->int_flags |= INT_IRQ2_TMB | INT_FIQ_TMB;
                 if (m->int_ctrl & INT_IRQ2_TMB)
                     unsp_interrupt(&m->cpu, 3 + 2);        /* IRQ2 */
             } else {
-                m->timer_b_count = (uint16_t)(count + ticks);
+                m->timer_b_count = (uint16_t)count;
             }
         }
     }

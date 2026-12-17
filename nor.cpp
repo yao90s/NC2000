@@ -130,14 +130,18 @@ bool read_nor(uint16_t addr, uint8_t &value){
         if(debug_level>=1) printf("FIXME, got NOR_CMD::SW_ID !!!!!!!! addr=%04x\n",addr);
         //assert(false);
         if(addr==0x8000) {
-            if(pc1000mode){
+            if(pc1000mode||nc3000mode){
                 value= 0xBF; //from wayback
             }else if(nc2000mode||nc1020mode){
                 value= 0xC7;// from datasheet but not sure if it's exactly same database
             }else assert(false);
             return true;
         }else if (addr==0x8001){
-            value= 0xD7;
+            if(pc1000mode||nc1020mode||nc2000mode){
+                value = 0xD7;
+            }else if(nc3000mode){
+                value = 0xD8;
+            }else assert(false);
             return true;
         }else {
             value= 0xff;
@@ -250,12 +254,12 @@ void write_nor0(uint16_t addr,uint8_t value){
         if (fp_type == NOR_CMD::BYTE_PROGRAM) {
             memmap[addr>>13][addr&0x1fff] &= value;
             fp_step = 4;
-            if(pc1000mode) reset_nor_status();
+            if(pc1000mode||nc3000mode) reset_nor_status();
             return;
         } else if (fp_type == NOR_CMD::INFO_BYTE_PROGRAM) {
             nor_info_block[addr & 0xFF] &= value;
             fp_step = 4;
-            if(pc1000mode) reset_nor_status();
+            if(pc1000mode||nc3000mode) reset_nor_status();
             return;
         } else if (fp_type == NOR_CMD::BLOCK_OR_MASS_ERASE || fp_type == NOR_CMD::INFO_OR_BMASS_ERASE) {
             if (addr_is_0x5555 && value == 0xAA) {
@@ -284,7 +288,7 @@ void write_nor0(uint16_t addr,uint8_t value){
                 memset(nor_info_block, 0xFF, 0x100);
             }
             fp_step = 6;
-            if(pc1000mode) reset_nor_status();
+            if(pc1000mode||nc3000mode) reset_nor_status();
             return;
         }
         else if (fp_type == BLOCK_OR_MASS_ERASE) {
@@ -298,7 +302,7 @@ void write_nor0(uint16_t addr,uint8_t value){
                     memset(&memmap[addr>>13][addr&0x1000],0xff,0x1000);
                 }else assert(false);
                 fp_step = 6;
-                if(pc1000mode) reset_nor_status();
+                if(pc1000mode||nc3000mode) reset_nor_status();
                 return;
             }
         } else if (fp_type == INFO_OR_BMASS_ERASE) {
@@ -306,7 +310,7 @@ void write_nor0(uint16_t addr,uint8_t value){
                 printf("[nor] wanna erase infoblock size 256 B\n");
                 memset(nor_info_block, 0xFF, 0x100);
                 fp_step = 6;
-                if(pc1000mode) reset_nor_status();
+                if(pc1000mode||nc3000mode) reset_nor_status();
                 return;
             }
         }
@@ -316,8 +320,16 @@ void write_nor0(uint16_t addr,uint8_t value){
         reset_nor_status();
         return;
     }
-    
-    if(debug_level>=1) printf("error occurs when operate in flash! addr=%04x value=%02x; fp_step=%d tp_type=%d\n",addr,value,fp_step,fp_type);
+
+    // Mid-command sequence (unlock or erase setup): invalid cycle aborts back to read mode.
+    // Latched modes (SW_ID/INFO_READ/POLL_STATUS and post-op READY at step 4/6) only exit on 0xF0.
+    bool in_cmd_seq = (fp_step == 1 || fp_step == 2) ||
+        ((fp_type == NOR_CMD::BLOCK_OR_MASS_ERASE || fp_type == NOR_CMD::INFO_OR_BMASS_ERASE) &&
+         (fp_step == 3 || fp_step == 4 || fp_step == 5));
+    if (debug_level >= 1)
+        printf("[nor] unexpected flash write: addr=%04x value=%02x step=%d type=%d%s\n",
+               addr, value, fp_step, fp_type, in_cmd_seq ? "; resetting" : "");
+    if (in_cmd_seq) reset_nor_status();
 }
 
 bool write_nor(uint16_t addr, uint8_t value){

@@ -3,6 +3,7 @@
 #include "state.h"
 #include "dsp061_bridge.h"
 #include <SDL2/SDL.h>
+#include <atomic>
 
 extern nc2k_states_t nc2k_states;
 
@@ -111,35 +112,59 @@ void write_data_to_dsp(uint8_t high,uint8_t low){
  * DSP's busy line, so the decoder never gets far ahead of the DAC.
  */
 static deque<signed short> sound_stream_dsp061;
+// Only the emulation thread may read the live DSP registers during playback.
+static std::atomic<uint32_t> dsp061_mix_rate{0};
 /* 64000 samples = 1.0 s @64 kHz; last-resort guard only (the backpressure in
  * dsp061_bridge keeps it near 3000). */
 static const size_t dsp061_max_queue = 64000;
 
-extern "C" int dsp061_queue_len(void) { return (int)sound_stream_dsp061.size(); }
+extern "C" int dsp061_queue_len(void) {
+    if (g_audio_device) SDL_LockAudioDevice(g_audio_device);
+    int count = (int)sound_stream_dsp061.size();
+    if (g_audio_device) SDL_UnlockAudioDevice(g_audio_device);
+    return count;
+}
 
 /* Playback stopped: fade the not-yet-played tail out instead of letting the
  * resampler replay it at the 8 kHz idle rate (that is the "noise after
  * quitting a game" artifact). */
 extern "C" void dsp061_flush_queue(void) {
-    if (sound_stream_dsp061.empty()) return;
-    int16_t last = sound_stream_dsp061.back();
-    sound_stream_dsp061.clear();
-    const int n = 96;
-    for (int i = 0; i < n; i++)
-        sound_stream_dsp061.push_back((int16_t)((int32_t)last * (n - i) / n));
+    if (g_audio_device) SDL_LockAudioDevice(g_audio_device);
+    if (!sound_stream_dsp061.empty()) {
+        int16_t last = sound_stream_dsp061.back();
+        sound_stream_dsp061.clear();
+        const int n = 96;
+        for (int i = 0; i < n; i++)
+            sound_stream_dsp061.push_back((int16_t)((int32_t)last * (n - i) / n));
+    }
+    if (g_audio_device) SDL_UnlockAudioDevice(g_audio_device);
 }
+
+/*
+ * ---- SPCE061A stream statistics -------------------------------------------
+ * Produced/consumed counts and, most importantly, `dsp061_starves`: the output
+ * resampler needed a new input sample and the queue was empty.  A rising
+ * starve count is exactly what "声音很卡" sounds like (the resampler has to
+ * substitute 0).  NC3_SND_DEBUG=1 prints these once in a while.
+ */
+unsigned dsp061_starves = 0;
+unsigned dsp061_consumed = 0;
+unsigned dsp061_pushed = 0;
+unsigned dsp061_overruns = 0;
 
 int dsp061_drain_disabled = 0;   /* headless tool taps the ring itself */
 static void drain_dsp061_audio(void) {
     if(dsp061_drain_disabled) return;
+    dsp061_mix_rate.store(nc3_dsp_sample_rate(), std::memory_order_relaxed);
     signed short tmp[128];
     for (int guard = 0; guard < 8; guard++) {
         int got = nc3_dsp_audio(tmp, 128);
         if (got <= 0) break;
         if (g_audio_device) SDL_LockAudioDevice(g_audio_device);
         for (int i = 0; i < got; i++) {
-            if (sound_stream_dsp061.size() >= dsp061_max_queue) continue;
+            if (sound_stream_dsp061.size() >= dsp061_max_queue) { dsp061_overruns++; continue; }
             sound_stream_dsp061.push_back(tmp[i]);
+            dsp061_pushed++;
         }
         if (g_audio_device) SDL_UnlockAudioDevice(g_audio_device);
         if (got < 128) break;
@@ -213,6 +238,7 @@ void dsp_call_back(unsigned char* p, int len) {
 //this function simulates the consumption speed of wqx dsp
 //so that wqx will not feel the glitch of host's sound card processing speed
 void dsp_move(int len /*unit sample*/){
+    if (len <= 0 || sound_stream_dsp_wqx.empty()) return;
     if (g_audio_device) SDL_LockAudioDevice(g_audio_device);
     for(int i=0;i<len;i++){
         if(sound_stream_dsp_wqx.empty()) break;
@@ -236,6 +262,60 @@ bool sound_busy() {
 }
 
 // Single audio mixing callback: pulls beeper (44100 Hz) and DSP (8 kHz), resamples DSP, mixes, clamps.
+/*
+ * One output frame of the SPCE061A stream.  The ratio follows whatever the 061
+ * firmware programmed into TimerA (8 kHz idle .. 63.8 kHz music); the phase
+ * and the two look-ahead samples are static so the stream stays continuous
+ * across callbacks.  `dsp061_starves` counts the frames where a new input
+ * sample was needed but the queue was empty (the resampler then uses 0) -
+ * that is the measurable form of "声音很卡".
+ */
+static double g_061_phase = 0.0;
+static float  g_061_s0 = 0.0f, g_061_s1 = 0.0f;
+/* Last stream rate the 061 used.  The firmware drops TimerA back to ~8 kHz as
+ * soon as it has decoded a clip, while most of the clip is still queued; using
+ * the instantaneous rate would replay that tail 4.6x too slow ("声音很卡").
+ * Latch the last *stream* rate (>= 12 kHz) and keep using it until the queue
+ * drains.  Never latch the idle rate - that is the trap the old tree hit. */
+static double g_061_stream_ratio = 0.0;
+
+static inline int next_061_sample(double ratio)
+{
+    const double stream_min = 12000.0 / (double)BEEPER_AUDIO_HZ;
+    if (ratio >= stream_min) g_061_stream_ratio = ratio;
+    double use = ratio;
+    if (g_061_stream_ratio > use) use = g_061_stream_ratio;   /* play the tail out */
+    if (use <= 0.0) return 0;
+    g_061_phase += use;
+    while (g_061_phase >= 1.0) {
+        g_061_phase -= 1.0;
+        g_061_s0 = g_061_s1;
+        if (!sound_stream_dsp061.empty()) {
+            g_061_s1 = (float)sound_stream_dsp061.front();
+            sound_stream_dsp061.pop_front();
+            dsp061_consumed++;
+        } else {
+            g_061_s1 = 0.0f;          /* underrun: substitute silence */
+            dsp061_starves++;
+        }
+    }
+    /* Once the tail is fully drained, forget the latched rate. */
+    if (sound_stream_dsp061.empty()) g_061_stream_ratio = 0.0;
+    return (int)(g_061_s0 + (g_061_s1 - g_061_s0) * (float)g_061_phase);
+}
+
+/* Headless regression hook: consume `frames` output frames at the current DAC
+ * rate *without* a sound card, using exactly the mixer's resampler.  This is
+ * what lets the headless harness reproduce the GUI's audio timing. */
+extern "C" void dsp061_mix_consume(int frames)
+{
+    if (!nc3000mode) return;
+    uint32_t r061 = nc3_dsp_sample_rate();
+    double ratio = (r061 >= 4000 && r061 <= 96000)
+                 ? (double)r061 / (double)BEEPER_AUDIO_HZ : 0.0;
+    for (int i = 0; i < frames; i++) (void)next_061_sample(ratio);
+}
+
 static void audio_mix_cb(void* userdata, Uint8* stream, int len_bytes) {
     // We open the device as AUDIO_S16LSB mono
     Sint16* out = (Sint16*)stream;
@@ -246,13 +326,30 @@ static void audio_mix_cb(void* userdata, Uint8* stream, int len_bytes) {
     static int last_beeper_sample=0;
     /* NC3000's SPCE061A stream: linear resampler, ratio follows the rate the
      * 061 firmware programmed (8 kHz idle .. 63.8 kHz music). */
-    static double g_061_phase = 0.0;
-    static float  g_061_s0 = 0.0f, g_061_s1 = 0.0f;
     double g_061_ratio = 0.0;
     if (nc3000mode) {
-        uint32_t r061 = nc3_dsp_sample_rate();
+        uint32_t r061 = dsp061_mix_rate.load(std::memory_order_relaxed);
         if (r061 >= 4000 && r061 <= 96000)
             g_061_ratio = (double)r061 / (double)BEEPER_AUDIO_HZ;
+    }
+    if (nc3000mode && getenv("NC3_SND_DEBUG")) {
+        /* Queue health, printed a few times a second.  starv+ > 0 = the 061 is
+         * not producing fast enough (choppy audio); ovr+ > 0 = the host side
+         * is dropping samples. */
+        static int blk = 0, qmax = 0;
+        static unsigned pushed_last = 0, cons_last = 0, starv_last = 0, ovr_last = 0;
+        int q = (int)sound_stream_dsp061.size();  // SDL holds the device lock here
+        if (q > qmax) qmax = q;
+        if ((blk++ % 25) == 0) {
+            printf("[mix] ratio=%.3f q=%d qmax=%d push+%u cons+%u starv+%u ovr+%u\n",
+                   g_061_ratio, q, qmax,
+                   dsp061_pushed - pushed_last, dsp061_consumed - cons_last,
+                   dsp061_starves - starv_last, dsp061_overruns - ovr_last);
+            fflush(stdout);
+            qmax = 0;
+            pushed_last = dsp061_pushed; cons_last = dsp061_consumed;
+            starv_last = dsp061_starves; ovr_last = dsp061_overruns;
+        }
     }
 
     for (int i = 0; i < frames; ++i) {
@@ -297,21 +394,7 @@ static void audio_mix_cb(void* userdata, Uint8* stream, int len_bytes) {
         //dsp_f=filter2(dsp_f);
 
         // 3) SPCE061A stream (NC3000), same linear interpolation
-        int d061_sample = 0;
-        if (g_061_ratio > 0.0) {
-            g_061_phase += g_061_ratio;
-            while (g_061_phase >= 1.0) {
-                g_061_phase -= 1.0;
-                g_061_s0 = g_061_s1;
-                if (!sound_stream_dsp061.empty()) {
-                    g_061_s1 = (float)sound_stream_dsp061.front();
-                    sound_stream_dsp061.pop_front();
-                } else {
-                    g_061_s1 = 0.0f;
-                }
-            }
-            d061_sample = (int)(g_061_s0 + (g_061_s1 - g_061_s0) * (float)g_061_phase);
-        }
+        int d061_sample = next_061_sample(g_061_ratio);
 
         // 4) Mix and clamp (you can add per-stream gains here if needed)
         int mixed = (int)(beeper_sample * beeper_volume + dsp_f * speaker_volume) + d061_sample;

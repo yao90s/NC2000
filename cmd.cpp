@@ -391,6 +391,51 @@ void handle_cmd(string str){
 		return;
 	}
 
+	/*
+	 * call <idx_hex> <bank_hex> / call1 <idx_hex> <bank_hex>
+	 *
+	 * Drop a tiny stub at $3000 that fires INT $bank:idx.  `call` spins on
+	 * "INT / CLC / BCC -6" (keeps re-entering the routine); `call1` fires it
+	 * exactly once and stores the returned carry flag into $03F0, then spins.
+	 * That is how the self-test menu's verdict is read out of a headless run:
+	 *     --cmd-at 30000 "call1 04 10" --dump-ram 0x3F0 1 out.bin   (01 = pass)
+	 * (`call` alone cannot show the result: the NC3000's SPCE061 self-test
+	 * runs a ~250 ms round and the final screen only flashes for a few ms.)
+	 */
+	if(cmds[0]=="call"){
+			if(cmds.size()<3){
+				printf("usage: call <idx_hex> <bank_hex>\n");
+				return;
+			}
+			uint8_t idx=(uint8_t)stoi(cmds[1],0,16);
+			uint8_t bank=(uint8_t)stoi(cmds[2],0,16);
+			uint8_t buf[]={0x00, idx, bank, 0x18, 0x90, 0xfa};
+			copy_to_addr(0x3000, buf, sizeof buf);
+			cpu->PC=0x3000;
+			printf("stub INT $%02X%02X at $3000\n", bank, idx);
+			return;
+	}
+	if(cmds[0]=="call1"){
+			if(cmds.size()<3){
+				printf("usage: call1 <idx_hex> <bank_hex>   (result -> $03F0)\n");
+				return;
+			}
+			uint8_t idx=(uint8_t)stoi(cmds[1],0,16);
+			uint8_t bank=(uint8_t)stoi(cmds[2],0,16);
+			uint8_t buf[]={
+				0x00, idx, bank,      /* $3000: INT $bank:idx      */
+				0xA9, 0x00,           /* $3003: LDA #$00           */
+				0x90, 0x02,           /* $3005: BCC $3009 (carry clear -> keep 0) */
+				0xA9, 0x01,           /* $3007: LDA #$01           */
+				0x8D, 0xF0, 0x03,     /* $3009: STA $03F0          */
+				0x4C, 0x0C, 0x30,     /* $300C: JMP $300C (spin)   */
+			};
+			copy_to_addr(0x3000, buf, sizeof buf);
+			cpu->PC=0x3000;
+			printf("stub call1 INT $%02X%02X at $3000 (result -> $03F0)\n", bank, idx);
+			return;
+	}
+
 	if(cmds[0]=="create_folder" || cmds[0]=="create_folder_hex"){
 			if(cmds.size()<2){
 				printf("not enough argument\n");

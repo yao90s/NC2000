@@ -61,6 +61,10 @@ void init_resource() {
     std::cout << "Failed to create renderer : " << SDL_GetError() << std::endl;
     exit(-1);
   }
+  if (!init_lcd_texture(renderer)) {
+    std::cout << "Failed to create LCD texture : " << SDL_GetError() << std::endl;
+    exit(-1);
+  }
 
   lcdview = new MyLCDView(("resource/lcdstripe_slice_"+lcdstripe_suffix+".json").c_str());
   lcdview->loadStripeTexture(("resource/lcdstripe_"+lcdstripe_suffix+".bmp").c_str(), renderer);
@@ -111,6 +115,8 @@ static int autokey_parse_sym(const char *s)
     if (!strcmp(s, "LEFT"))  return SDLK_LEFT;
     if (!strcmp(s, "RIGHT")) return SDLK_RIGHT;
     if (!strcmp(s, "TAB"))   return SDLK_TAB;
+    if (!strcmp(s, "F5"))       return SDLK_F5;
+    if (!strcmp(s, "F11"))      return SDLK_F11;
     if (!strcmp(s, "PAGEUP"))   return SDLK_PAGEUP;
     if (!strcmp(s, "PAGEDOWN")) return SDLK_PAGEDOWN;
     if (!strcmp(s, "HOME"))     return SDLK_HOME;

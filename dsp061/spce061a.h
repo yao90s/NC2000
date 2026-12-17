@@ -27,6 +27,8 @@ typedef struct {
     uint16_t timer_b_data, timer_b_ctrl, timer_b_count;
     uint32_t timer_frac;            /* fractional TimerA tick accumulator */
     uint32_t timer_frac_b;          /* fractional TimerB tick accumulator */
+    uint32_t timer_a_step, timer_b_step;
+    uint32_t timer_clock_select, timer_clock_fosc, timer_clock_div;
     /* 1 kHz timebase (P_INT_Ctrl bit4 = IRQ4_1KHZ).  Real silicon derives it
      * from Fosc; the model never generated it because no host had needed it
      * until the NC3000's SACM_MS01 tempo counter showed up.  Off by default so
@@ -100,7 +102,12 @@ void spce_uart_rx(spce_t *m, uint8_t byte);
 
 /* Level-driven interrupt check (UART _IRQ7).  Call once per emulated
  * instruction from the host's inner loop. */
-void spce_poll_irq(spce_t *m);
+static inline void spce_poll_irq(spce_t *m)
+{
+    if (m->uart_rx_head != m->uart_rx_tail &&
+        (m->uart_cmd1 & 0x0080u) && m->cpu.enable_irq)
+        unsp_interrupt(&m->cpu, 3 + 7);
+}
 
 /* Drive the external level of input pins (host -> chip).  Bits whose direction
  * is "output" are ignored; use these for buttons, handshake/flow-control lines

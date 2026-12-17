@@ -25,6 +25,9 @@ extern WqxRom nc2k_rom;
 
 nc2k_states_t nc2k_states;
 
+/* RunTimeSlice()'s time-base carry accumulator (see RunTimeSlice). */
+static int64_t cycle_carry = 0;
+
 void save_state(string file_name){
 	if(file_name.empty()) file_name=nc2k_rom.statesPath;
 	else file_name+=".state";
@@ -208,10 +211,28 @@ void RunTimeSlice(uint32_t time_slice) {
 		new_cycles= new_cycles * fast_forward_limit;
 	}
 
-	nc2k_states.target_cycles += new_cycles;
+	/*
+	 * Main-CPU time-base compensation (ported from the old NC3000 tree,
+	 * docs/NC3000模拟器_改造计划.md §14):
+	 * cpu_run3() executes in cpu_batch (= 64 cycles) batches, so a
+	 * RunTimeSlice(1) that wants 10240 cycles overshoots by ~25 cycles on
+	 * average (measured: one slice = 10265 cycles = 0.24% fast, so the clock
+	 * drifts over a long run).  Subtract the previous slice's overshoot from
+	 * this slice; the long-term rate is then exactly CYCLES_MS.
+	 */
+	if (cycle_carry > 0) {
+		uint64_t sub = (cycle_carry > (int64_t)new_cycles) ? new_cycles : (uint64_t)cycle_carry;
+		new_cycles -= (uint32_t)sub;
+	} else if (cycle_carry < 0) {
+		new_cycles += (uint32_t)(-cycle_carry);
+	}
+	if (new_cycles == 0) new_cycles = 1;      /* always run a little, so no dead loop */
 
+	u64_t target_cycles = nc2k_states.cycles + new_cycles;
 	u64_t cycles_at_entry = nc2k_states.cycles;
-	while (nc2k_states.cycles < nc2k_states.target_cycles && !reload_pending) {
+	u64_t next_audio_pump = cycles_at_entry + CYCLES_MS;
+
+	while (nc2k_states.cycles < target_cycles && !reload_pending) {
 		if(cpu_loop_version == CPU_RUN1){
 			cpu_run();
 		}else if (cpu_loop_version == CPU_RUN2){
@@ -221,12 +242,25 @@ void RunTimeSlice(uint32_t time_slice) {
 		}else{
 			assert(false);
 		}
-		post_cpu_run_sound_handling();
+		// Beeper edges are timestamped at the I/O write. Batch the host
+		// queue transfers, even when a caller requests a long slice.
+		if (!nc3000mode || nc2k_states.cycles >= next_audio_pump ||
+		    nc2k_states.cycles >= target_cycles) {
+			post_cpu_run_sound_handling();
+			next_audio_pump = nc2k_states.cycles + CYCLES_MS;
+		}
 	}
 
+	cycle_carry = (int64_t)(nc2k_states.cycles - cycles_at_entry) - (int64_t)new_cycles;
+
 	if(nc3000mode){
-		/* the NC3000's SPCE061A gets 49.152/9.65 instructions per main cycle */
-		nc3_dsp_run(nc3_dsp_insns_for(nc2k_states.cycles - cycles_at_entry));
+		/* Keep the 061 in step with the main CPU: its crystal is a fixed
+		 * 49.152 MHz, so it needs 49152000/CYCLES_SECOND instructions per main
+		 * cycle (9.65 MHz -> 5.092...).  Extra time is handed to it from inside
+		 * the UART polling (nc3_dsp_rx_ready), so a slow 061 never deadlocks the
+		 * firmware. */
+		u64_t ran = nc2k_states.cycles - cycles_at_entry;
+		nc3_dsp_run(nc3_dsp_insns_for(ran));
 	}
 }
 

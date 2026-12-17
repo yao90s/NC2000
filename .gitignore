@@ -4,6 +4,7 @@ obj_xp32/
 *.o
 *.exe
 *.dll
+out/
 out*.txt
 err*.txt
 shot*.png

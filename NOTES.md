@@ -24,8 +24,9 @@ submodule, no generated firmware blob: the image is loaded at run time.
 | `dsp061_bridge.cpp/.h` | 061 <-> main-CPU glue (time base, UART, reset line, DAC) |
 | `sound.cpp` | 061 DAC stream + resampler mixed into the existing audio callback |
 | `io_new.cpp` | `$0E` bit4 = DSP busy / bit3 = DSP /RESET, `$1C` key groups |
-| `iv_uart.cpp` | `$3A` bytes go to the 061 in NC3000 mode |
-| `nc2000.cpp` | `RunTimeSlice()` gives the 061 `49152000/CYCLES_SECOND` insns/cycle |
+| `iv_uart.cpp` | `$3A-$3D` routing: 061 session vs host; `$3B`/`$3C` status bits |
+| `nc2000.cpp` | `RunTimeSlice()` time-base carry + `49152000/CYCLES_SECOND` to the 061 |
+| `headless/` | regression harness (`--press` / `--cmd-at` / `--dump-061` …) |
 | `dsp/` | stub for Lee's unpublished SPDS104A core (NC2000/NC1020 audio) |
 
 ## Build
@@ -35,8 +36,18 @@ The toolchain (mingw-w64 + SDL2) is not in this repo.  Resolution order:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\build.ps1          # nc2000.exe   (x64)
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -Headless # nc2000_headless.exe
 powershell -ExecutionPolicy Bypass -File .\build.ps1 -XP      # nc2000_xp.exe (32-bit/WinXP)
+powershell -ExecutionPolicy Bypass -File .\build.ps1 -XP -Headless
 ```
+
+All four targets are verified to build with the (external) mingw-w64 + SDL2
+toolchain; the 32-bit XP headless build reproduces the x64 acceptance numbers
+exactly (it uses the interpreter - the x86-64 dynarec is compiled out).
+
+`build.ps1` is the tested build path.  `CMakeLists.txt` (upstream's) now also
+lists `dsp061_bridge.cpp` + the four `dsp061/*.c` files, but that path has not
+been re-tested here (no cmake on this machine).
 
 ## Run
 
@@ -44,12 +55,17 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1 -XP      # nc2000_xp.exe (3
 # NC3000 (needs the FULL 69,172,224-byte nand dump, not a truncated one)
 .\nc2000.exe --nc3000 --rom D:\roms\nc3000
 
-# the 061 firmware: 64 KB factory dump
+# the 061 firmware: 64 KB factory dump (order: --dsp-fw, NC3_DSP_FW,
+# roms/dsp/061.dat, <rom>.061)
 set NC3_DSP_FW=C:\path\to\061.dat
 ```
 
-Without `NC3_DSP_FW` the bridge looks for `roms/dsp/061.dat` and then
-`<rom>.061`; if none is found the NC3000 still boots, just silent.
+`roms/` is git-ignored.  Copy the 64 KB `061.dat` (283D, the same image the real
+device reports in self-test: `f7 10 3b 30` / `3d 28`) from the old tree's
+`WQX_NC3K_SYS/spce061a/rom/061.dat` to `roms/dsp/061.dat`.  Without it the
+NC3000 still boots, just silent.  Only the first 64,512 bytes are used (the
+image is `0x8200..0xFFFF` = 32,256 words; the last 1 KB of the 64 KB dump is
+ignored, same as the old tree).
 
 ## Status / known issues
 
@@ -58,35 +74,259 @@ Without `NC3_DSP_FW` the bridge looks for `roms/dsp/061.dat` and then
   to 69 MB with 0xFF; the firmware then believes the filesystem is damaged and
   powers off before drawing anything.  Use a complete dump.
 * Boot → 2×6 main menu → 游戏 → 华容道 (level select and the board) all work
-  with `NC3_AUTOKEYS`; the 061 is loaded and running (`reset entry $8243`).
-* **Open: the 6502 never starts the DSP protocol.**  In a 30 s session the
-  firmware issues ~2000 `$3A` accesses but *none* with the register bank
-  (bk = `$3D & 3`) set to 0, so no data byte ever reaches the 061 (`tx=0`),
-  the DAC stays at its 8 kHz idle rate and no samples are produced.
-  The old standalone tree sends 702 bytes in the same dictionary scenario
-  (`[061] sent=702 recvd=12`, 39997 samples @36790 Hz), so this is a wiring
-  difference, not the 061 core.
-  Next step: instrument a copy of the old tree
-  and compare the `$3A`/`$3D` access sequence byte for byte.
+  with `NC3_AUTOKEYS`; the 061 is loaded and running.
+* **The DSP link works.**  The old standalone tree's `spce061_bridge.cpp` was
+  ported into `dsp061_bridge.cpp` and the `$3A-$3D` wiring was fixed (see
+  below).  Headless acceptance, dictionary pronunciation:
 
-  A/B done so far (old tree rebuilt in `%TEMP%\old3k` with the same trace):
-  * dictionary lookup itself works on the new tree - the LCD shows
-    "A [ei] 英文字母之第一个字母", and `$C7` decodes 0D / 0x61 / 0F;
-  * both trees read the DSP ready line `$0E` as `08` (bit4 = not busy);
-  * the old tree polls `$0E` **40+ times** before the handshake, the new one
-    only **14** and then gives up, never writing `$3A = 0xBB`;
-  * swapping in the old tree's ROM set changes nothing, so it is not the ROM.
-  => the firmware gives up on the coprocessor after ~12 polls.  Next: find
-  what it is waiting for in that loop (watch the firmware PCs between the
-  `$0E` reads, or diff the two bridges' `nc3_dsp_ready()` side effects - the
-  old one advances the chip by 24 instructions per poll, ours does too, but
-  the old bridge also keeps a `link_active` window and a `g_slice_charged`
-  budget that our trimmed version may have dropped).
+  ```powershell
+  .\nc2000_headless.exe --nc3000 --rom <roms/nc3000> --ms 20000 --hold 120 `
+    --press 6500 5 6 --press 12000 5 1 --press 13500 5 0 --press 15000 0 5 `
+    --press 16500 5 1 --press 17000 2 3 --press 18000 2 3 `
+    --dump-061 out\dic.wav
+  ```
+
+  gives `[061] sent=702 recvd=12 timeouts=0 rx_overrun=0` and 20000 ms of
+  emulated time in ~3.5-4.3 s wall clock (36-38 % of it inside the 061).
+  Sample count is **39,999 @ 36,790 Hz** vs the old tree's documented 39,997;
+  the extra 2 samples are explained below (the audio itself is identical).
+
+  S600 stream without the firmware's dictionary path (raw 200-frame feed):
+  ```powershell
+  .\nc2000_headless.exe --nc3000 --rom <roms/nc3000> --ms 30000 --hold 120 `
+    --press 6500 5 6 --dsp-play <old tree>\docs\reference\vnt200.bin `
+    --dump-061 out\s600.wav
+  # old tree: 195,167 @ 36790 ; ported: 195,169 (byte-identical after 2 samples)
+  ```
+
+  Root cause of the old dead link (was: ~2000 `$3A` accesses, none at bank 0,
+  `tx=0`): with `ENABLE_SERIAL_PORT` undefined, the stubbed host-serial backend
+  returned `false` from `is_write_ready()`, so `$3B` bit5 (TxRDY) read as 0
+  forever.  The BIOS waits for TxRDY before every protocol byte, gave up after
+  ~12 polls and never sent the `0xBB` handshake.  Fixed in `iv_uart.cpp`:
+  `is_write_ready()`/`is_read_ready()` now come from the 061 (`$3A` data is
+  routed only during a 061 session and only while `TMR` bit5 enables the UART,
+  as in the old tree).  `NC3_UART_OWNER=061|host` overrides the auto session.
+* The remaining 2-sample delta is **not** a DSP issue.  Both trees feed the
+  061 the identical instruction sequence; the difference is that the ported
+  6502/BIOS flow performs **two extra** early DSP initialisations (5 × `$0E`
+  /RESET pulses vs 3 in the old tree), and each boot-time `spce_init` runs the
+  061 through its start-up, which writes one `DAC=0` sample.  Evidence:
+  `new[n+2] == old[n]` for every sample of both the dictionary stream (39,997)
+  and the S600 `--dsp-play` stream (195,167 → 195,169); only 2 leading zero
+  samples differ.  The same extra init also adds the 6 handshake bytes
+  (`BB 0A AA 00 AA 01`): `sent=3858` (old) vs `3864` (new) for the S600 run.
+  Byte-level diff with the documented old baseline SHA
+  `E0D5B5FE…AB67` therefore matches after dropping those 2 samples.
+
+### Why the ported tree runs the 061 reset twice more
+
+Traced with `NC3_TRACE_F97C=1` (new) and `--count/--stack-at F97C` (old source
+build) over the 20 s dictionary run:
+
+| tree | `$F97C` inits | when (ms) | return stack (top frame first) |
+|---|---|---|---|
+| old | 3 | 12055, 12190, 13536 | `$60F9 ← $B147 ← $442A ← $E9C6` (×3) |
+| new | 5 | 426, 7312, 12071, 12206, 13552 | 12071/12206/13552 = **byte-identical** to old; 426 = `$60F9 ← $B547 ← $E9C6`, 7312 = `$60F9 ← $3047 ← …` |
+
+So the pronunciation path is exactly the same; the two extra entries come from
+**different call sites** (`$B547`, `$3047`) that the old tree never executes.
+They enter the *full* pulse routine at `$F965` (`LDA $0435 / AND #$F7 /
+STA $0E` → `JSR $FB73` delay → `ORA #$08 / STA $0E`), while the old tree at
+~437 ms only runs the plain "set bit3" code at `$C2D0` (`LDA #$08 / STA $0E`,
+a no-op because bit 3 is already high from the t=0 boot).
+
+The trigger is a **sub-millisecond boot-phase offset**, not a 061/link
+difference.  Evidence (CPU-visible 64 KB snapshots, `--snap-at`):
+at 1 ms the stack/far-call shadow `$043C` already differs (`D2` vs `D3`);
+at 8–15 ms only the top stack byte differs; at 20 ms the bank-switched page at
+`$3000` differs (same physical page, different phase); at 40–300 ms the only
+difference is the `$30CB` UART-init delay-loop counter.  By 420 ms the
+far-call/bank shadows (`$0435/$0436/$0437/$043B/$043C`) diverge and the
+firmware takes the "re-init the DSP" branch instead of the old tree's
+"just set /RESET" branch.  The two trees' `nand.cpp` (boot-time NAND timing)
+is the most likely source of that offset (not proven yet); it is **not**
+fixable in the bridge.
+
+* 061 self-test item 9 (`NC3` → 自测 → `SPCE061检测`) passes:
+  ```powershell
+  .\nc2000_headless.exe --nc3000 --rom <roms/nc3000> --ms 33000 --hold 150 `
+    --press 4000 5 6 --cmd-at 30000 "call1 04 10" --dump-ram 0x3F0 1 out\r.bin
+  # out\r.bin[0] = 01 ; [061] sent=12 recvd=16 hist=C0 BB 0B BB
+  ```
+  (`call1`/`call` are headless stubs that fire one `INT bank:idx` and store the
+  returned carry in `$03F0`; the same commands exist in the old tree.)
 * 061 firmware loading from the NAND (`/sysdir/升级061.bin`) is not implemented
-  yet - for now the 64 KB dump must be supplied via `NC3_DSP_FW`.
+  yet - for now the 64 KB dump must be supplied via `--dsp-fw` / `NC3_DSP_FW`.
 * NC2000/NC1020/PC1000 audio needs Lee's SPDS104A core, which upstream does not
   publish; `dsp/dsp.cpp` here is a stub (beeper only).
 * NC3000 clock: 9.65 MHz (real device, measured from its own prompt tones).
-  Upstream uses 10.24 MHz.
-* Headless harness / perf counters / IrDA host bridge / XP build are not ported
-  into this tree yet.
+* The old tree's remaining port work (self-test menu plumbing, IrDA host bridge,
+  `--uart-passthrough`) is still not ported here.
+
+### Audio playback (why the GUI used to sound choppy)
+
+The 061 decodes a dictionary word **~3.4x faster than realtime**: it writes all
+~20,000 DAC samples (~540 ms of audio) in ~130 ms of emulated time, then drops
+TimerA back to its ~8 kHz idle rate and sends `0xAA 01` (sleep).  The host-side
+queue has to play that out.  Two things used to get in the way:
+
+* `nc3_dsp_run()` clocked the DAC FIQ **only while the firmware's decode-gate
+  bit was high**, so the stream rate was active for only ~130 ms of the 540 ms;
+* the gate/`0xAA 01` path **flushed the queue** at that point, dropping
+  **14,651 of 20,000 samples (73 % of every word)**, and the resampler then
+  replayed whatever was left at the 8 kHz idle ratio (4.6x slow).
+
+Measured with the headless virtual sound card (`--mix-test`, 44.1 kHz
+consumer): before, `produced=39999 consumed=8079`, 7,703 starves/s during the
+word.  Fixes:
+
+* `dsp061_bridge.cpp`: a stream is armed while **TimerA runs at a stream rate
+  (>= 12 kHz)**, not only while the gate bit is set; end-of-stream no longer
+  flushes the queue.
+* `sound.cpp`: the resampler **latches the last stream rate** and keeps using
+  it until the queue drains (the idle rate is never latched - that is the trap
+  the old tree hit).
+* `iv_uart.cpp`: `0xAA 01` only ends the UART session; it does not flush.
+
+After: `produced=39999 consumed=39999` (nothing dropped), ~4 k starves/s left
+(mostly the lead-in before the first decoded sample).  The decoded audio itself
+is unchanged (same SHA as before the fix, and still identical to the old tree
+after the 2-sample shift).
+
+### Performance: where the CPU actually goes
+
+The 061 and the 6502 run in the same thread; `dsp061_bridge.cpp` calls the 061
+core **directly** (`$3A` write -> `n3_send` -> 061 UART peripheral), there is no
+queue or serialisation between them.  Removing/merging the bridge layer would
+save nothing measurable - the cost is the 061 interpreter itself:
+
+| scenario | `[061] busy` | notes |
+|---|---|---|
+| 20 s dictionary run (mostly idle) | ~36 % of wall | idle slices are capped at 3000 061 insns |
+| 30 s S600 `--dsp-play` | ~84 % of wall | chip decodes at full 49.152 MHz budget |
+| same, `NC3_JIT=1` | ~84 % (no gain) | dynarec works (`blocks=620`) but the per-instruction host hooks dominate |
+
+`nc3_dsp_stats()` now prints the glue breakdown, e.g. for the 20 s dictionary
+run: `ready 295 calls, rx 235864 calls / 62.2M insns = 64.8 % of all 061
+insns, write 726, read 28`.  The BIOS polls `$3C` ~11.8k times/s and each poll
+advances the 061 by 64/512 instructions - that is the real "connection" cost,
+but those are the firmware's own instructions consuming the slice budget, not
+bridge overhead.  Actual savings would come from optimising the 061 core/hooks
+(old tree's plan §36.7), not from removing the bridge.
+
+### Upstream comparison and 061 optimisation (2026-11-30)
+
+The `nc3000` branch and `origin/new_main` share base `bf30221` and have
+13 and 137 commits of their own, respectively. Upstream is at `a60e114`.
+A trial merge reported conflicts in `comm.cpp`, `io_new.cpp`, `key_new.cpp`,
+`nc2000.cpp`, and `sound.cpp`. Upstream also rewrites the NAND, memory map,
+reset and timer models. Those changes need a dedicated NC3000 timing and
+save-state regression. The new `dsp_new/` code implements the SPDS104A
+parallel register interface. This branch emulates the NC3000's SPCE061A
+through its UART and retains the measured 9.65 MHz main clock.
+
+| Ported change | Upstream commits |
+|---|---|
+| 65C02 zero-page indirect pointer wraps from `$FF` to `$00` | `f822b3c` |
+| Correct LCD persistence branch and reuse the streaming texture | `001d63e`, `469def6` |
+| NC3000 NOR ID `BF D8`, program/erase completion and recovery from an invalid unlock | `dea97e2`, `46618d2`, `8a63861` |
+| NAND command, address, data and erase-bound validation | `38505fd`, `f41d196` |
+| RTC 10-bit day counter, read-only `TR_ms` and `MSR`, NC3000 baud codes | `e4e1943`, `e39ee95` |
+
+The checked-in `dsp061/` core now checks the UART IRQ condition inline, caches
+the resolved Timer A/B increments per device, and fetches ordinary ROM
+instructions directly. The timer cache is refreshed when a source, crystal
+or divider changes. UART polling, timer overflow and DAC clocking still
+happen in the same order. `build.ps1` rebuilds the C objects when a 061
+header changes so both the x64 and XP targets use the same device layout.
+
+Windows x64 headless benchmark on an i9-12900H, with JIT off and full DAC
+capture. Both builds include the upstream fixes. Three paired runs used
+the same logical CPU and inputs. Process time is Windows
+`TotalProcessorTime` and 061 time is the `[061] busy` log, which measures
+scheduled slices.
+
+| Workload | Median process CPU time | Median 061 slice time |
+|---|---:|---:|
+| 20 s dictionary run, including the boot tune | 10.219 → 9.172 s (−10.2%) | 4.515 → 3.543 s (−21.5%) |
+| 20.5 s run with a 200-frame S600 stream | 7.453 → 6.047 s (−18.9%) | 7.079 → 5.573 s (−21.3%) |
+
+The dictionary runs produced byte-identical WAVs before and after the 061
+change. Compared with the branch before the upstream fixes, the same boot
+tune and dictionary samples are present with 13 fewer samples between
+them. The S600 test used the complete `lee2` dump and completed all 200
+frames with zero timeouts. Its 195,169 samples at 36,790 Hz matched across
+the x64 builds and the rebuilt XP headless binary.
+
+The main-menu LCD matched the initial checkout. The Huarongdao level
+selection produced the same LCD and 515,978 DAC samples at 63,833 Hz with
+both 061 builds. Self-test item 9 returned `$03F0=01` on the complete
+`nc3000_dl` dump. The timer comparison matched over 150,000 updates and
+an interrupt-time timer control write. The x64 JIT differential boot
+smoke and a NOR ID/program/erase smoke test passed.
+
+All four Windows targets were rebuilt. The x64 SDL software-renderer
+startup was exercised on Windows. Benchmark and regression output is in
+`out/nc3000-upstream-20261130/`.
+
+### Regression checklist
+
+Run from this directory with the 64 KB firmware at `roms/dsp/061.dat` and the
+full NAND at `<roms/nc3000>`:
+
+| item | headless options | expect |
+|---|---|---|
+| dictionary pronunciation | `--ms 20000 --hold 120 --press 6500 5 6 --press 12000 5 1 --press 13500 5 0 --press 15000 0 5 --press 16500 5 1 --press 17000 2 3 --press 18000 2 3 --dump-061 out\dic.wav` | `sent=702 recvd=12`; 39999 @36790 (old tree 39997, identical after 2-sample shift) |
+| S600 direct feed | `--ms 30000 --hold 120 --press 6500 5 6 --dsp-play <vnt200.bin> --dump-061 out\s600.wav` | 195169 @36790 (old tree 195167, identical after 2 samples) |
+| 061 self-test item 9 | `--ms 33000 --hold 150 --press 4000 5 6 --cmd-at 30000 "call1 04 10" --dump-ram 0x3F0 1 out\r.bin` | `out\r.bin[0] == 01` |
+| boot to prompt | `--ms 15000 --dump-lcd out\lcd.bin` | LCD buffer has non-zero pixels (272 bytes at 15 s) |
+| NC2000 regression | `--nc2000 --rom <roms/nc2000> --ms 3000` | boots, `cycles≈15,360,032`, no 061 activity |
+
+### NC3000 audio and decoder wait loop (2026-12-16)
+
+On the shared UART, AA 01 releases the 061 only at command boundaries.
+The first song under Network sends this pair inside a 0x33 data block
+about 0.95 s into playback. See [test/uart_frame.cpp](test/uart_frame.cpp).
+Replay it with `NC3_AUTOKEYS=6000:N,12000:ENTER,13000:F11,14000:DOWN,15000:DOWN,16000:DOWN,17000:DOWN,18000:ENTER,19000:ENTER`.
+For the full test NAND, watch for continuing UART writes and audio at
+31958 Hz after the first second.
+
+The 283D S600 decoder now uses at most level 8 while playing speech.
+The dictionary requests 11, which clips peaks before host resampling.
+The cap affects emulated working RAM only. Compare with the original
+gain using `NC3_SPEECH_HEADROOM=0` and the same input sequence.
+Replay apple with `NC3_AUTOKEYS=6500:N,12000:ENTER,13500:F5,15000:A,15500:P,16000:P,16500:L,17000:E,18000:ENTER,19000:PAGEUP,21500:PAGEUP`.
+
+The interpreter now batches complete iterations of the 283D A1600, MS01 and S600 wait loop
+at $8232. It runs the first iteration normally, then advances the watchdog,
+CPU cycles, instruction count and timers for the repeats before Timer A
+overflows. A pending UART byte, a queued command, a decode request, tracing,
+an active JIT or a different ROM disables this shortcut. The bridge still
+uses the original CPU and DAC clocks. The headless log reports the number of
+instructions skipped since the most recent DSP reset.
+
+The [performance report](docs/nc3000-wqx-web-061.md) includes the input
+sequence. Run [test/ms01_wait.c](test/ms01_wait.c) with the 283D dump to
+compare the full peripheral and CPU state with ordinary interpretation.
+
+## Debug switches
+
+| variable / option | effect |
+|---|---|
+| `--dsp-fw <file>` | 061 firmware image (also `NC3_DSP_FW`; overrides the auto search) |
+| `NC3_DBG` | once a second: 6502/061 PC, link counters, busy line, DAC |
+| `NC3_DBG_IO` | first 4000 writes to `$3A-$3D` with bank/TMR |
+| `NC3_DSP_POLARITY` | invert the `$0E` bit4 ready-line experiment |
+| `NC3_TRACE_F97C` | log every `$F972/$F97C` DSP-reset pulse with the 6502 stack |
+| `NC3_TRACE_READY` | log the first 40 `$0E` ready-line polls (061 busy/steps) |
+| `--mix-test` | headless: drive the 061 resampler with a virtual 44.1 kHz card (`[mix-test] produced/consumed/starves`) |
+| `NC3_SND_DEBUG` | GUI: print `[mix] ratio/q/push/cons/starv/ovr` a few times a second |
+| `--snap-at <ms> <file>` | headless: dump the CPU-visible 64 KB at that ms |
+| `NC3_UART_OWNER=061\|host` | force the UART owner (default auto/session) |
+| `NC3_DSP_NO_CAP` | do not cap the 061 to 3000 insns per slice while idle |
+| `NC3_SPEECH_HEADROOM=0` | keep the firmware speech gain for comparison (283D S600 only) |
+| `NC3_FAST_WAIT=0` | turn off the 283D decoder wait optimization for comparison (default on) |
+| `NC3_RESET_BUSY_MS` | report `$0E` busy for N ms after a 061 reset (default 0) |
+| `NC3_JIT=1` | x86-64 dynarec for the 061 (default off) |
+| `NC3_JIT_HIST=1` | unSP opcode histogram at exit |

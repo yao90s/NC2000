@@ -6,6 +6,7 @@
 #include <string>
 #include "comm.h"
 #include "dsp/dsp.h"
+#include "dsp061_bridge.h"
 #include "iv_uart.h"
 #include "nor.h"
 #include "settings.h"
@@ -99,6 +100,7 @@ void process_args(int argc, char *argv[])
 		{"debug-timer", no_argument, 0, 1},
 		{"power-save", required_argument, 0, 1},
 		{"rom", required_argument, 0, 1},
+		{"dsp-fw", required_argument, 0, 1},
 		{"pixel-size", required_argument, 0, 1},
 		{"gap-size", required_argument, 0, 1},
 		{"lcd-scale", required_argument, 0, 1},
@@ -192,6 +194,11 @@ void process_args(int argc, char *argv[])
 			else if(strcmp(long_options[option_index].name,"port")==0)
 			{
                 listen_port = atoi(optarg);
+			}
+			else if(strcmp(long_options[option_index].name,"dsp-fw")==0)
+			{
+				/* 061 firmware image (64 KB factory dump); see dsp061_bridge.cpp */
+				nc3_dsp_fw_path = optarg;
 			}
 			else if(strcmp(long_options[option_index].name,"nc1020")==0)
 			{

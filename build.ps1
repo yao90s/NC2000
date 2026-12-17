@@ -88,13 +88,19 @@ $cSources = @(
 $cFlags = @('-std=c99', '-O2', '-w', "-I$root\dsp061", "-I$root") + $osFlags
 
 New-Item -ItemType Directory -Force -Path $objDir | Out-Null
+$newestDspHeader = Get-ChildItem -LiteralPath (Join-Path $root 'dsp061') -Filter '*.h' -File |
+    Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
 $cObjects = @()
 foreach ($c in $cSources) {
     $full = Join-Path $root $c
     if (!(Test-Path $full)) { throw "missing source: $full" }
     $o = Join-Path $objDir ((Split-Path -Leaf $c) + '.o')
     $cObjects += $o
-    if ((Test-Path $o) -and ((Get-Item $o).LastWriteTime -gt (Get-Item $full).LastWriteTime)) { continue }
+    if (Test-Path $o) {
+        $builtAt = (Get-Item $o).LastWriteTimeUtc
+        if ($builtAt -gt (Get-Item $full).LastWriteTimeUtc -and
+            $builtAt -gt $newestDspHeader.LastWriteTimeUtc) { continue }
+    }
     & $gcc @cFlags -c $full -o $o
     if ($LASTEXITCODE -ne 0) { throw "failed to compile $c" }
 }

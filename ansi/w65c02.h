@@ -158,6 +158,11 @@ inline uint16_t CPU_PEEKW(uint16_t addr){
     return  (CPU_PEEK((addr)) + (CPU_PEEK((addr + 1)) << 8));
 }
 
+inline uint16_t CPU_PEEKW_ZP(uint8_t addr){
+    const uint8_t lo = CPU_PEEK(addr);
+    return lo | (CPU_PEEK(static_cast<uint8_t>(addr + 1)) << 8);
+}
+
 inline void CPU_POKE(uint16_t addr, uint8_t a)   
 { 
   void       CStore(uint16_t addr, uint8_t value);

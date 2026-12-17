@@ -29,6 +29,25 @@ PCB layout:
 
 The rest of Readme is going to be in Chinese, there are a few more english materials in [wiki](https://github.com/wangyu-/NC2000/wiki).
 
+# NC3000 / SPCE061A (branch `nc3000`)
+
+This branch adds the NC3000's **SPCE061A** voice coprocessor on top of
+upstream's NC3000 shell (6502 SoC, NAND, keyboard, LCD).  The 061 core is
+vendored in `dsp061/`; it decodes S600/S200 speech and MS01/A1600 music and
+feeds the existing mixer, so NC3000 pronunciation and music work and self-test
+item 9 (`SPCE061检测`) passes.
+
+```powershell
+# needs the FULL 69,172,224-byte nand dump and the 64 KB 061 firmware dump
+.\nc2000.exe --nc3000 --rom roms/nc3000 --dsp-fw roms/dsp/061.dat
+
+.\build.ps1                 # nc2000.exe          (x64 GUI)
+.\build.ps1 -Headless       # nc2000_headless.exe (regression harness)
+```
+
+**Status, headless regression commands (dictionary / S600 / self-test),
+known issues and the debug switches are in [NOTES.md](NOTES.md).**
+
 # Screenshots
 <img width="812" alt="image" src="https://github.com/user-attachments/assets/541a872a-c93b-438b-9c44-86c8df19c784" />
 

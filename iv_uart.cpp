@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <set>
 #include "iv_uart.h"
+#include "dsp061/uart_frame.h"
 #include "state.h"
 #include "dsp061_bridge.h"
 #include <sys/types.h>
@@ -66,6 +67,81 @@ void write_rcr1(uint8_t value){
     if(value & RCR1_SAMPLE) del_iv(IV_SAMPLE);
     //the 3 low bits are self clear
     RCR1= value&0xf8;
+}
+
+/*
+ * ==================== NC3000: when does the UART belong to the 061? ======
+ *
+ * On the NC3000 $3A-$3D is a single UART shared by the SPCE061A voice link,
+ * IrDA and the wired/host link (they are the same physical port).  The old
+ * NC3000 tree models "ownership" as a *session*:
+ *
+ *   session start = /RESET pulse on $0E bit3, or the host writing 0xBB
+ *   session end   = 0xAA 0x01 (061 sleep), or 5 s of no 061 traffic
+ *
+ * Outside a session the port belongs to the host (serial/IrDA) and **must not
+ * advance the 061**.  That matters beyond routing: `is_read_ready()` is what
+ * the BIOS polls at $3B/$3C, and the old bridge only pushes the chip forward
+ * (nc3_dsp_rx_ready) while a session is active.  Letting it run outside a
+ * session changes the busy-line timing the firmware sees and makes it reset
+ * the coprocessor more often than the real machine does.
+ *
+ * NC3_UART_OWNER=061 forces the old "always 061" behaviour; =host disables
+ * the link entirely (useful when debugging the serial path).
+ */
+static int  dsp_uart_owner = -1;          /* 0=host 1=061 2=auto */
+static bool dsp_session = false;
+static uint64_t dsp_session_cyc = 0;
+static Dsp061Frame dsp_frame;
+#define DSP_SESSION_IDLE_MS 5000
+
+/* sound.cpp: drop the not-yet-played 061 tail (explicit stop only) */
+extern "C" void dsp061_flush_queue(void);
+
+static int dsp_owner_mode(void)
+{
+    if (dsp_uart_owner < 0) {
+        const char *e = getenv("NC3_UART_OWNER");
+        if (e && (e[0] == '0' || e[0] == 'h' || e[0] == 'H')) dsp_uart_owner = 0;
+        else if (e && (e[0] == '1' || e[0] == '6')) dsp_uart_owner = 1;
+        else dsp_uart_owner = 2;
+    }
+    return dsp_uart_owner;
+}
+
+void nc3_dsp_session_begin(void)
+{
+    if (!nc3000mode || dsp_owner_mode() == 0) return;
+    dsp_frame = {};
+    dsp_session = true;
+    dsp_session_cyc = nc2k_states.cycles;
+}
+
+static bool dsp_session_active(void)
+{
+    int m = dsp_owner_mode();
+    if (m == 1) return true;
+    if (m == 0) return false;
+    if (dsp_session) {
+        uint64_t now = nc2k_states.cycles / (uint64_t)CYCLES_MS;
+        uint64_t last = dsp_session_cyc / (uint64_t)CYCLES_MS;
+        if (now - last > DSP_SESSION_IDLE_MS) dsp_session = false;
+    }
+    return dsp_session;
+}
+
+/* Process the handshake itself as the first command of a new session. */
+static bool dsp_tx_to_061(uint8_t b)
+{
+    if (dsp_owner_mode() == 0) return false;
+    if (!dsp_session_active()) {
+        if (b != 0xBB) return false;
+        nc3_dsp_session_begin();
+    }
+    dsp_session_cyc = nc2k_states.cycles;
+    // The sleep command still goes to the 061. Play queued speech to the end.
+    if (dsp_frame.sleep_command(b)) dsp_session = false;
+    return true;
 }
 
 /*
@@ -195,7 +271,6 @@ void handle_uart_parameter_change(){
     if(!uart_advance) return;
     if(!uart_port) return ;
     int baud=nc2k_states.BSR & 0x0f;
-    if(baud>12) baud=12;
     int translated_baudrate;
     switch (baud){
         case 0: translated_baudrate= 230400; break;
@@ -210,9 +285,23 @@ void handle_uart_parameter_change(){
         case 9: translated_baudrate= 600; break;
         case 10: translated_baudrate= 300; break;
         case 11: translated_baudrate= 150; break;
-        case 12: translated_baudrate= 75; break;
+        case 12: case 13: case 14: case 15:
+            translated_baudrate= 75; break;
         default:
             assert(false);
+    }
+    if(nc3000mode){
+        // looks like datasheet is wrong or out dated.
+        // value comfirmed by wqxfixer
+        // 0 -----> 230400  same as spdc1024
+        // 1 -----> 115200  same as spdc1024
+        // 15 -----> 921600
+        if(baud == 15) { //confirmed
+            translated_baudrate= 921600;
+        }
+        if(baud == 14) { //guess only
+            translated_baudrate= 460800;
+        }
     }
     if(translated_baudrate != current_baudrate && !baudrate_override){
         if(uart_log_level>=1) printf("changing baudrate to %d\n",translated_baudrate);
@@ -252,10 +341,19 @@ void handle_uart_parameter_change(){
 void open_serial_port(char *port_name){
     printf("WARN: open_serial_port() is called but it is disabled at compile time\n");
 }
-bool is_write_ready() {return false;}
-bool is_read_ready() {return false;}
-void write_one_byte(uint8_t byte) {return;}
-uint8_t read_one_byte() {return 0xff;}
+/*
+ * No host serial backend is compiled in (ENABLE_SERIAL_PORT is not defined):
+ * on the NC3000 this UART is the SPCE061A link, so the status bits the BIOS
+ * polls must reflect the 061 and not a (non-existent) COM port.
+ *
+ * In particular $3B bit5 = TxRDY.  The BIOS waits for it before writing every
+ * protocol byte; reporting 0 here makes it give up after ~12 polls without ever
+ * sending the 0xBB handshake (tx=0, DAC stays at its 8 kHz idle rate).
+ */
+bool is_write_ready() {if(nc3000mode && nc3_dsp_up()) return true; return false;}
+bool is_read_ready() {if(nc3000mode && nc3_dsp_up()) return dsp_session_active() && nc3_dsp_rx_ready() != 0; return false;}
+void write_one_byte(uint8_t byte) {if(nc3000mode) { nc3_dsp_write(byte); return; } return;}
+uint8_t read_one_byte() {if(nc3000mode) return nc3_dsp_read(); return 0xff;}
 void clear_read_buffer(const char *hint){return;}
 void handle_uart_parameter_change(){}
 #endif
@@ -275,7 +373,6 @@ uint32_t g_3a_writes=0, g_3a_enabled=0, g_3a_reads=0, g_3a_bk0=0, g_3a_bk0rd=0;
 uint8_t read_3a_inner(){
     g_3a_reads++;
     if(bk==0) g_3a_bk0rd++;
-    if(nc3000mode && bk==0 && nc3_dsp_up()) return nc3_dsp_read();   /* NC3000: \ is the DSP link */
     if(bk==0){
         /*if( (TMR&0x20) == 0 and (IVR&0x04) ==0){
             printf("uart read but both not enabled\n");
@@ -289,7 +386,9 @@ uint8_t read_3a_inner(){
             printf("uart read but clock not enabled\n");
             return 0xff;
         }*/
-        if(nc3000mode) return nc3_dsp_read();   /* NC3000: this UART is wired to the SPCE061A */
+        if(nc3000mode && nc3_dsp_up())
+            return dsp_session_active() ? nc3_dsp_read() : 0xff;   /* NC3000: DSP link (session only) */
+        if(nc3000mode) return 0xff;
         return read_one_byte();
     } else if(bk==1){
         return BSR;    } else if(bk==2){
@@ -309,7 +408,6 @@ uint8_t read_3a(){
 void write_3a(uint8_t value){
     g_3a_writes++;
     if(bk==0) g_3a_bk0++;
-    if(nc3000mode && bk==0 && nc3_dsp_up()){ nc3_dsp_write(value); return; }
     if(0) {
         printf("[3a] #%u bk=%d TMR=%02X val=%02X\n", g_3a_writes, (int)bk,
                (unsigned)nc2k_states.TMR, (unsigned)value);
@@ -331,6 +429,10 @@ void write_3a(uint8_t value){
             printf("uart write but clock not enabled\n");
             return ;
         }*/
+        if(nc3000mode && nc3_dsp_up()){
+            if(dsp_tx_to_061(value)) nc3_dsp_write(value);
+            return;
+        }
         g_3a_enabled++;
         write_one_byte(value);
     }else if(bk==1){        BSR=value;
@@ -422,7 +524,7 @@ uint8_t read_3c_inner(){
         }
         return MCR;
     } else if(bk==1){
-        return MSR;
+        return MSR & 0xee; // bits 4 and 0 always read back as 0
     } else if(bk==2){
         return TMR;
     } else if(bk==3){
@@ -446,7 +548,7 @@ void write_3c(uint8_t value){
     if(bk==0){
         MCR=value;
     } else if(bk==1){
-        MSR=value;
+        // MSR is read-only
     } else if(bk==2){
         if((TMR^value)&0x20){
             if(uart_log_level>=1) printf("uart enable/disable change\n");
@@ -517,14 +619,13 @@ void write_3d(uint8_t value){
             if(uart_log_level>=1) printf("TFRST\n");
             //TODO TFRST
         }
-        if(value & 0x80){
-            if(uart_log_level>=1) printf("BKRT\n");
+        if(value & 0x08){
+            if(uart_log_level>=1) printf("BRKT\n");
         }
         if(value & 0xc0){
             if(uart_log_level>=1) printf("FIFO trigger not zero !!! value= %x\n",value>>6);
         }
-        // 3 is zero when read back
-        // 45 should be zero when read back as well??
+        // bit 2 is zero when read back; bits 4,5 (RFRST/TFRST) are self-clear
         FCR=value&0xc8;
     }
     else if(bk==2){

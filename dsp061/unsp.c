@@ -578,8 +578,17 @@ uint32_t unsp_hist_op[65536];      /* 精确到 16 位 opcode 的计数（挑 JI
 uint32_t unsp_step(unsp_t *cpu)
 {
     uint16_t lpc = cpu->r[R_PC];
-    uint16_t op = unsp_read(cpu, lpc);
+    uint16_t op;
     uint32_t cycles;
+
+    /* Firmware normally executes from on-chip ROM. Fall back when a window
+     * may shadow it, the address is special, or a trace needs the bus read. */
+    if (lpc >= 0x8000u && lpc != 0xffffu && cpu->rom &&
+        lpc >= cpu->rom_base && lpc < cpu->rom_end &&
+        !cpu->win && !cpu->rd_trace)
+        op = cpu->rom[lpc - cpu->rom_base];
+    else
+        op = unsp_read(cpu, lpc);
 
     if (unsp_hist_enabled) {
         unsp_hist[(op >> 12) & 15][(op >> 6) & 7]++;
