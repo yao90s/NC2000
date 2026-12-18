@@ -6,6 +6,58 @@ NC3000's SPCE061A voice coprocessor.
 The local `new_main` tracks `wangyu-/NC2000:new_main`. Merge changes from
 that branch into `nc3000` to retain the NC3000 audio implementation.
 
+## Windows R2 · 2026-12-18
+
+[Portable package and checksum](https://github.com/yao90s/NC2000/releases/tag/nc3000-20261218-r2) · [Chinese quick start](README.md) · [Performance report](docs/nc3000-wqx-web-061.md)
+
+The package contains both GUI and headless executables for x64 and x86.
+Run the commands below in the extracted `app` folder, or from the project
+root after building and copying `roms/`. Use `nc2000_xp_headless.exe` on
+32-bit Windows. The GUI launchers remain at the top level of the package.
+
+### Changes since the first December 18 build
+
+The [standalone SPCE061A changes](https://github.com/yao90s/WQX-SPCE061-Emulator/commit/247ed85fc5484818a1904d8813422abf90383f47)
+were integrated in [3459366](https://github.com/yao90s/NC2000/commit/3459366a22d7d2407b6c1dec56bbcb21781b430f).
+The 6502 volume cap at `$0A98` belongs to the host. Direct calls clamp to
+the 283D level table at 0–15. The 061 has 2,048 RAM words, `$0000–$07FF`.
+The link rejects missing payloads and lengths above 255 for command `0x22`.
+The direct input file must contain whole 18-byte frames. Keyboard coordinates
+are in the range 0–7, and a RAM dump must fit the 64 KiB CPU address space.
+
+Timer A is driven by the firmware by default. A positive `fire_every` can
+replace it during diagnostic playback when `audio_off` is clear. The full
+emulator leaves this override disabled. A batch without timer or timebase
+events advances in constant time. Otherwise the interpreter preserves each
+edge, counting coincident A and B edges once in either-timer DAC mode.
+
+### Choosing a recording
+
+| Option | What the file contains |
+|---|---|
+| `--dump-061 song.wav` | A listening copy at the first output rate. Later samples are held for their original durations. Trailing holds after the last firmware write are omitted. |
+| `--dump-061-raw codes.wav` | Every DAC2 latch, including final holds. The header uses the highest rate seen. Use this for sample comparisons. |
+| `--mix-test` or `--mix-jitter` | Virtual sound card statistics. Run separately from a DAC dump, which bypasses the mixer queue. |
+
+The first network song runs at 31,958 Hz following the 63,833 Hz boot music.
+A single WAV header cannot describe both clock rates. R2 captures each
+sample at the latch with its source rate. The signed 16-bit output retains
+10 significant bits. JIT verification suppresses duplicate callback output
+when replaying a translated block in the interpreter.
+
+### Release checks
+
+Both Windows builds passed [DAC](test/dac.c), [volume and packet limits](test/volume.c),
+[UART framing](test/uart_frame.cpp), [capture](test/dac_capture.cpp) and
+[1,583 decoder wait comparisons](test/ms01_wait.c). Jitter tests showed zero
+missing samples during seconds 21–36 of the first network song and 23–30
+of Huarongdao. The two packaged headless executables produced matching
+listening copies and matching raw files on the same test image. Timing can
+vary with the RTC and NAND contents. SDL tests used a dummy audio device.
+
+The following development history includes earlier measurements of register
+writes and boot behaviour. Use the R2 modes above for new recordings.
+
 ### Upstream sync (2026-12-17)
 
 Merged upstream through [321c8ff](https://github.com/wangyu-/NC2000/commit/321c8ffc946ab8afdee56717fcaca11adb69ad45).
@@ -51,7 +103,7 @@ submodule, no generated firmware blob: the image is loaded at run time.
 | `io_new.cpp` | `$0E` bit4 = DSP busy / bit3 = DSP /RESET, `$1C` key groups |
 | `iv_uart.cpp` | `$3A-$3D` routing: 061 session vs host; `$3B`/`$3C` status bits |
 | `nc2000.cpp` | `RunTimeSlice()` time-base carry + `49152000/CYCLES_SECOND` to the 061 |
-| `headless/` | regression harness (`--press` / `--cmd-at` / `--dump-061` …) |
+| `headless/` | regression harness and rate-aware DAC capture (`--dump-061`, `--dump-061-raw`) |
 | `dsp_new/` | upstream SPDS104A command interface and audio decoder |
 
 ## Build
@@ -82,15 +134,13 @@ been re-tested here (no cmake on this machine).
 
 # the 061 firmware: 64 KB factory dump (order: --dsp-fw, NC3_DSP_FW,
 # roms/dsp/061.dat, <rom>.061)
-set NC3_DSP_FW=C:\path\to\061.dat
+$env:NC3_DSP_FW = 'C:\path\to\061.dat'
 ```
 
-`roms/` is git-ignored.  Copy the 64 KB `061.dat` (283D, the same image the real
-device reports in self-test: `f7 10 3b 30` / `3d 28`) from the old tree's
-`WQX_NC3K_SYS/spce061a/rom/061.dat` to `roms/dsp/061.dat`.  Without it the
-NC3000 still boots, just silent.  Only the first 64,512 bytes are used (the
-image is `0x8200..0xFFFF` = 32,256 words; the last 1 KB of the 64 KB dump is
-ignored, same as the old tree).
+`roms/` is git-ignored. Copy the complete `app/roms` folder from the
+portable package or use matching dumps from your own device. The 283D
+factory dump contains 65,536 bytes. The emulator maps its first 64,512 bytes
+to words `0x8200–0xFFFF`. Without the 061 firmware the NC3000 boots silently.
 
 ## Status / known issues
 
@@ -102,29 +152,16 @@ ignored, same as the old tree).
   with `NC3_AUTOKEYS`; the 061 is loaded and running.
 * **The DSP link works.**  The old standalone tree's `spce061_bridge.cpp` was
   ported into `dsp061_bridge.cpp` and the `$3A-$3D` wiring was fixed (see
-  below).  Headless acceptance, dictionary pronunciation:
+  below). See the [regression checklist](#regression-checklist) for commands.
 
-  ```powershell
-  .\nc2000_headless.exe --nc3000 --rom <roms/nc3000> --ms 20000 --hold 120 `
-    --press 6500 5 6 --press 12000 5 1 --press 13500 5 0 --press 15000 0 5 `
-    --press 16500 5 1 --press 17000 2 3 --press 18000 2 3 `
-    --dump-061 out\dic.wav
-  ```
+### Early port measurements
 
-  gives `[061] sent=702 recvd=12 timeouts=0 rx_overrun=0` and 20000 ms of
-  emulated time in ~3.5-4.3 s wall clock (36-38 % of it inside the 061).
-  Sample count is **39,999 @ 36,790 Hz** vs the old tree's documented 39,997;
-  the extra 2 samples are explained below (the audio itself is identical).
+The following reset and playback measurements were made before the 10-bit
+timer-latched DAC. The historical dictionary and S600 captures contained
+39,999 and 195,169 samples respectively. These counts describe the original
+write trace and are retained for the investigation below.
 
-  S600 stream without the firmware's dictionary path (raw 200-frame feed):
-  ```powershell
-  .\nc2000_headless.exe --nc3000 --rom <roms/nc3000> --ms 30000 --hold 120 `
-    --press 6500 5 6 --dsp-play <old tree>\docs\reference\vnt200.bin `
-    --dump-061 out\s600.wav
-  # old tree: 195,167 @ 36790 ; ported: 195,169 (byte-identical after 2 samples)
-  ```
-
-  Root cause of the old dead link (was: ~2000 `$3A` accesses, none at bank 0,
+Root cause of the old dead link (was: ~2000 `$3A` accesses, none at bank 0,
   `tx=0`): with `ENABLE_SERIAL_PORT` undefined, the stubbed host-serial backend
   returned `false` from `is_write_ready()`, so `$3B` bit5 (TxRDY) read as 0
   forever.  The BIOS waits for TxRDY before every protocol byte, gave up after
@@ -296,18 +333,20 @@ startup was exercised on Windows. Benchmark and regression output is in
 
 ### Regression checklist
 
-Run from this directory with the 64 KB firmware at `roms/dsp/061.dat` and the
-full NAND at `<roms/nc3000>`:
+Run `.\nc2000_headless.exe --nc3000 --rom roms/nc3000 --dsp-fw roms/dsp/061.dat`
+with the options below. Create `out` before writing into it. The 200-frame
+fixture is a separate raw speech sample. Direct injection requires an idle
+DSP that can accept a new handshake, so adjust the timestamp to the image.
 
-| item | headless options | expect |
+| Item | Headless options | Expected result |
 |---|---|---|
-| dictionary pronunciation | `--ms 20000 --hold 120 --press 6500 5 6 --press 12000 5 1 --press 13500 5 0 --press 15000 0 5 --press 16500 5 1 --press 17000 2 3 --press 18000 2 3 --dump-061 out\dic.wav` | `sent=702 recvd=12`; 39999 @36790 (old tree 39997, identical after 2-sample shift) |
-| S600 direct feed | `--ms 30000 --hold 120 --press 6500 5 6 --dsp-play <vnt200.bin> --dump-061 out\s600.wav` | 195169 @36790 (old tree 195167, identical after 2 samples) |
+| Dictionary pronunciation | `--ms 24500 --hold 120 --press 6500 5 6 --press 12000 5 1 --press 13500 5 0 --press 15000 0 5 --press 15500 4 1 --press 16000 4 1 --press 16500 1 1 --press 17000 2 4 --press 18000 5 1 --press 19000 2 3 --press 21500 2 3 --dump-061 out\apple.wav` | Two pronunciations of apple. The source rate during speech is 36,790 Hz. |
+| S600 direct feed | `--ms 20500 --hold 120 --press 6500 5 6 --dsp-play 12000 vnt200.bin --dump-061 out\s600.wav` | On the direct-feed test image, 195,263 samples at 36,790 Hz. The raw capture included 311,550 samples with terminal holds. |
 | 061 self-test item 9 | `--ms 33000 --hold 150 --press 4000 5 6 --cmd-at 30000 "call1 04 10" --dump-ram 0x3F0 1 out\r.bin` | `out\r.bin[0] == 01` |
 | boot to prompt | `--ms 15000 --dump-lcd out\lcd.bin` | LCD buffer has non-zero pixels (272 bytes at 15 s) |
 | NC2000 regression | `--nc2000 --rom <roms/nc2000> --ms 3000` | boots, `cycles≈14,745,600`, no 061 activity |
 
-### NC3000 audio and decoder wait loop (2026-12-16)
+### NC3000 audio and decoder wait loop (updated 2026-12-18)
 
 On the shared UART, AA 01 releases the 061 only at command boundaries.
 The first song under Network sends this pair inside a 0x33 data block
@@ -321,11 +360,11 @@ The virtual device requests 1024 frames, varies the callback time by ±9 ms
 and runs 0.1% fast. The mixer primes about 60 ms of audio. When the queue
 falls below 45 ms the bridge allows up to 1% extra DSP steps without changing
 the output sample rate. The following test should report zero `starv+`
-and continuous consumption from seconds 21 through 48. Idle time before
+and continuous consumption from seconds 21 through 36. Idle time before
 the song starts also increments the cumulative starvation counter.
 
 ```powershell
-.\nc2000_headless.exe --nc3000 --rom roms/nc3000 --hold 150 --press 6000 5 6 --press 12000 5 1 --press 13000 0 0 --press 14000 3 1 --press 15000 3 1 --press 16000 3 1 --press 17000 3 1 --press 18000 5 1 --press 19000 5 1 --ms 48000 --mix-jitter
+.\nc2000_headless.exe --nc3000 --rom roms/nc3000 --hold 150 --press 6000 5 6 --press 12000 5 1 --press 13000 0 0 --press 14000 3 1 --press 15000 3 1 --press 16000 3 1 --press 17000 3 1 --press 18000 5 1 --press 19000 5 1 --ms 36000 --mix-jitter
 ```
 
 The 283D dictionary requests level 11 under normal battery conditions.
@@ -359,6 +398,9 @@ compare the full peripheral and CPU state with ordinary interpretation.
 | `NC3_DSP_POLARITY` | invert the `$0E` bit4 ready-line experiment |
 | `NC3_TRACE_F97C` | log every `$F972/$F97C` DSP-reset pulse with the 6502 stack |
 | `NC3_TRACE_READY` | log the first 40 `$0E` ready-line polls (061 busy/steps) |
+| `--dump-061 <file>` | duration-correct mono WAV for listening |
+| `--dump-061-raw <file>` | one PCM value per DAC2 latch for regression tests |
+| `--mix-jitter` | virtual 1,024-frame callbacks with ±9 ms jitter and a 0.1% faster clock |
 | `--mix-test` | headless: drive the 061 resampler with a virtual 44.1 kHz card (`[mix-test] produced/consumed/starves`) |
 | `NC3_SND_DEBUG` | GUI: print `[mix] ratio/q/push/cons/starv/ovr` a few times a second |
 | `--snap-at <ms> <file>` | headless: dump the CPU-visible 64 KB at that ms |
