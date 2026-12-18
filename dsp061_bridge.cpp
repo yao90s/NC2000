@@ -10,8 +10,7 @@
  * The NC3000's main CPU is a 6502-compatible SPDC1064 at 9.65 MHz; its voice
  * coprocessor is an SPCE061A at 49.152 MHz.  Both run in the same thread:
  * the main CPU hands the 061 `49152000 / CYCLES_SECOND` instructions per main
- * cycle, and the DAC sample clock is derived from *our* time base (not from
- * the instruction count) so the decoder cannot run ahead of the sound card.
+ * cycle. The 061 peripheral timers latch DAC data as those steps run.
  *
  * Layout of the link (all in this file's scope):
  *   $3A write -> n3_send()      $3A read -> n3_recv()
@@ -71,9 +70,7 @@ static const n3_jit_ops k_n3_jit_ops = {
 /* How many 061 instructions we execute per emulated second: its crystal is
  * 49.152 MHz and the core runs one instruction per clock ⇒ 49.152 M.  The main
  * CPU runs at 9.65 MHz and hands the 061 `49152000/CYCLES_SECOND` instructions
- * per main cycle (see nc2000.cpp), so the two rates agree exactly.  The audio
- * FIQ must fire once per DAC sample, so the sample count for a slice is
- *     insns_this_slice * sample_rate / N3_INSN_PER_SEC. */
+ * per main cycle (see nc2000.cpp). */
 #define N3_INSN_PER_SEC 49152000u
 
 #define N3_FW_BASE   0x8200u
@@ -84,7 +81,6 @@ static const n3_jit_ops k_n3_jit_ops = {
 static spce_t        g_dsp;
 static nc3000_link_t g_link;
 static int           g_up = 0;
-static uint16_t      g_saved_speech_gain = 0;
 static uint16_t      g_fw_img[N3_FW_WORDS];
 static int           g_fw_loaded = 0;      /* the BIOS pulses /RESET several times at boot */
 static uint64_t      g_busy_until = 0;     /* NC3_RESET_BUSY_MS: report busy after a reset */
@@ -94,9 +90,15 @@ const char *nc3_dsp_fw_path = NULL;
 
 int nc3_dsp_up(void) { return g_up; }
 
+/* Carry fractional oscillator cycles across slices. Rounding each slice
+ * down loses DAC ticks during sustained playback at 63,833 Hz. */
+static uint64_t g_clock_remainder = 0;
+
 int nc3_dsp_insns_for(uint64_t main_cycles)
 {
-    uint64_t insns = (main_cycles * (uint64_t)N3_INSN_PER_SEC) / (uint64_t)CYCLES_SECOND;
+    uint64_t scaled = main_cycles * N3_INSN_PER_SEC + g_clock_remainder;
+    uint64_t insns = scaled / CYCLES_SECOND;
+    g_clock_remainder = scaled % CYCLES_SECOND;
     if (insns > 0x7FFFFFFFULL) insns = 0x7FFFFFFFULL;   /* keep catch-up slices from overflowing int */
     return (int)insns;
 }
@@ -123,10 +125,6 @@ struct PerfTimer {
 };
 }  /* namespace */
 
-/* fractional DAC-sample accumulator: the audio clock is derived from the main
- * CPU's time base (see nc3_dsp_run), not from the 061's instruction count. */
-static double   g_dsp_sample_acc = 0.0;
-static uint64_t g_dsp_fired = 0;      /* DAC samples we clocked in */
 static uint32_t dsp_push_last = 0;    /* audio_head at the previous log line */
 
 /*
@@ -267,17 +265,14 @@ int nc3_dsp_boot(void)
     g_dsp.cpu.r[0] = 0x07FF;          /* SP */
     g_dsp.cpu.r[7] = g_dsp.cpu.vec_area[2];   /* vec 2 = RESET */
 
-    g_saved_speech_gain = 0;
     n3_init(&g_link, &g_dsp, 40);
-    g_link.no_hold = 1;
-    /* The DAC clock is driven by our time base (see nc3_dsp_run): the
-     * firmware's UART polling hands the chip far more instructions than the
-     * crystal ratio, so an instruction-counted audio clock runs the decoder
-     * far too fast and the resampler turns that into noise. */
+    /* spce_tick drives Timer A during both UART polling and ordinary
+     * execution. Disable the standalone player's synthetic audio clock. */
     g_link.audio_off = 1;
 
     g_slice_charged = 0;
-    g_dsp_sample_acc = 0.0;
+    g_clock_remainder = 0;
+    dsp_push_last = 0;
     g_link_active_until = 0;
 
     /* run the 061 through its own start-up */
@@ -384,29 +379,6 @@ int nc3_dsp_write(uint8_t byte)
     return ok;
 }
 
-/* The 283D volume handler at $C562 stores level << 12 in RAM[1].
- * The dictionary requests 11, which clips some S600 peaks inside the
- * firmware, before SDL sees the samples. Use unity gain (8) at most
- * during speech, restoring the requested level when the decoder stops.
- * Never apply these RAM offsets to another firmware revision. */
-static void speech_headroom(uint32_t rate)
-{
-    static const char *option = getenv("NC3_SPEECH_HEADROOM");
-    static const bool enabled = !option || strcmp(option, "0") != 0;
-    if (!enabled || !g_link.rom_283d || g_link.rom_283d != g_dsp.cpu.rom) return;
-    uint16_t &gain = g_dsp.cpu.ram[1];
-    if (gain != 0x8000) g_saved_speech_gain = 0; // firmware wrote a new level
-    if (g_dsp.cpu.ram[0x04ce] == 4 && rate >= 12000) {
-        if (gain > 0x8000) {
-            g_saved_speech_gain = gain;
-            gain = 0x8000;
-        }
-    } else if (g_saved_speech_gain) {
-        gain = g_saved_speech_gain;
-        g_saved_speech_gain = 0;
-    }
-}
-
 void nc3_dsp_run(int steps)
 {
     if (!g_up || steps <= 0) return;
@@ -414,7 +386,6 @@ void nc3_dsp_run(int steps)
     PerfTimer _perf;                    /* NC3_PERF: wall-clock time this slice cost */
     int gate = (g_dsp.cpu.ram[0x0000] & 0x1000u) != 0;
     uint32_t r = spce_dac_sample_rate(&g_dsp);
-    speech_headroom(r);
     /*
      * Is a DAC stream armed?
      *
@@ -428,7 +399,7 @@ void nc3_dsp_run(int steps)
      * The physical rule is simpler: the DAC is clocked at whatever rate the
      * firmware programmed into TimerA.  So a stream is armed while TimerA runs
      * at a stream rate (>= 12 kHz; idle is ~8 kHz), independent of the gate
-     * bit.  The gate is still used for the end-of-stream flush below.
+     * bit. Keep running the chip until the firmware returns to idle.
      */
     int stream = gate || (r >= 12000u && r <= 96000u);
     static int last_stream = 0;
@@ -455,13 +426,6 @@ void nc3_dsp_run(int steps)
     }
     last_stream = stream;
 
-    /*
-     * `budget` = the "this slice should execute this many" figure derived from
-     * the main CPU's time base, and also **the DAC tick reference** (how many
-     * audio interrupts to fire below).
-     * `exec` = the instructions actually handed to the 061; back-pressure can
-     * shrink it.
-     */
     int budget = steps;
     /* When no stream is armed the chip only has to service the UART, so cap the
      * time we spend interpreting it (the 061 core is the expensive part). */
@@ -470,23 +434,21 @@ void nc3_dsp_run(int steps)
     g_slices++;
     if (stream) g_slices_gate++;
     int exec = budget;
-    /*
-     * Back-pressure: the real 061's DAC has only a tiny FIFO, so the decoder can
-     * never run ahead of the DAC.  Our 061 runs freely by instruction count and
-     * was measured to produce ~5% more samples than the DAC consumes; the excess
-     * piles up in the host-side queue (24000 samples ≈ 0.4 s).  When quitting a
-     * game the host has already sent stop (0xAA 00) but the queue keeps playing,
-     * and after the stop TimerA drops from 63.8 kHz back to 8 kHz so the
-     * resampling ratio changes 8:1 -> "weird sound after quitting".
-     * Use the host queue level as a DAC-FIFO approximation: scale the
-     * instruction budget down when the backlog exceeds the target.
-     */
+    /* Keep some slack on either side of the mixer's 60 ms prefill.
+     * The sound card and the emulator use independent clocks. A small
+     * sustained deficit used to drain the queue even after a good start.
+     * Run up to 1% more real DSP steps at low water, keeping Timer A,
+     * DAC quantization and the playback rate unchanged. A raw DAC dump
+     * bypasses the mixer and always reports an empty queue. */
     {
-        const int q_target = 3000;      /* ≈47 ms @64 kHz, close to the real device */
+        const int low = stream && r <= 96000 ? (int)(r * 45 / 1000) : 0;
+        const int high = low > 1500 ? low * 2 : 3000;
         int q = dsp061_queue_len();
-        if (q > q_target) {
-            exec = (int)((int64_t)budget * q_target / q);
+        if (q > high) {
+            exec = (int)((int64_t)budget * high / q);
             if (exec < 600) exec = 600; /* always leave enough to service the UART */
+        } else if (q > 0 && q < low) {
+            exec += budget / 100;
         }
     }
     if (stream) {
@@ -500,20 +462,14 @@ void nc3_dsp_run(int steps)
         if (r2 < 0) r2 = 0;
         remain = (int)r2;
     }
-    /*
-     * The DAC tick is derived from the main CPU's time base, not from "how many
-     * instructions the 061 executed".  Sample count uses **budget** (main-CPU
-     * time), not the actual top-up `remain`; the two together are what the real
-     * chip would execute in this slice.
-     */
     if (nc3_dsp_verbose >= 1) {
         static uint64_t last = 0;
         uint64_t now = nc2k_states.cycles / (uint64_t)CYCLES_MS;
         if (now - last >= 500) {
             last = now;
-            printf("[061] t=%llums gate=%d rate=%u avail=%d fired=%llu dac1=%04X dac2=%04X\n",
+            printf("[061] t=%llums gate=%d rate=%u avail=%d dac1=%04X dac2=%04X\n",
                    (unsigned long long)now, gate, r,
-                   spce_audio_avail(&g_dsp), (unsigned long long)g_dsp_fired,
+                   spce_audio_avail(&g_dsp),
                    g_dsp.dac1, g_dsp.dac2);
             printf("[061]     host queue = %d samples (~%.0f ms)\n",
                    dsp061_queue_len(), dsp061_queue_len() * 1000.0 / (double)(r ? r : 32000));
@@ -525,22 +481,10 @@ void nc3_dsp_run(int steps)
             fflush(stdout);
         }
     }
-    if (!stream || r < 4000 || r > 96000) {
-        run_charged(remain);
-        g_slice_charged = 0;
-        g_dsp_sample_acc = 0.0;
-        return;
-    }
-    g_dsp_sample_acc += (double)budget * (double)r / (double)N3_INSN_PER_SEC;
+    /* Natural timer overflows already latch and interrupt between instructions.
+     * A second burst of host ticks here would repeat the last sample. */
     run_charged(remain);
-    g_slice_charged = 0;                /* this slice is settled */
-    {
-        int fire = (int)g_dsp_sample_acc;
-        if (fire > 4096) fire = 4096;              /* keep up after a long stall */
-        g_dsp_sample_acc -= fire;
-        g_dsp_fired += (uint32_t)fire;
-        while (fire-- > 0) spce_timer_fire_audio(&g_dsp);
-    }
+    g_slice_charged = 0;
 }
 
 uint32_t nc3_dsp_sample_rate(void)
@@ -640,7 +584,6 @@ void nc3_dsp_stats(void)
            g_dsp.audio_overruns,
            (unsigned)(g_dsp.audio_head - g_dsp.audio_tail),
            spce_dac_sample_rate(&g_dsp));
-    printf("[061] dac fired=%llu (host-clocked)\n", (unsigned long long)g_dsp_fired);
     {
         /* Is the chip being starved of its instruction budget while it decodes?
          * `gate` = the firmware's decode flag, `granted/wanted` = how much of

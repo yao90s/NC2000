@@ -106,9 +106,9 @@ void beeper_on_io_write(int a){
 static deque<signed short> sound_stream_dsp061;
 // Only the emulation thread may read the live DSP registers during playback.
 static std::atomic<uint32_t> dsp061_mix_rate{0};
-/* 64000 samples = 1.0 s @64 kHz; last-resort guard only (the backpressure in
- * dsp061_bridge keeps it near 3000). */
+/* Last-resort guard. The bridge normally limits the backlog to about 90 ms. */
 static const size_t dsp061_max_queue = 64000;
+static bool dsp061_buffering = true;
 
 extern "C" int dsp061_queue_len(void) {
     if (g_audio_device) SDL_LockAudioDevice(g_audio_device);
@@ -122,6 +122,7 @@ extern "C" int dsp061_queue_len(void) {
  * quitting a game" artifact). */
 extern "C" void dsp061_flush_queue(void) {
     if (g_audio_device) SDL_LockAudioDevice(g_audio_device);
+    dsp061_buffering = true;
     if (!sound_stream_dsp061.empty()) {
         int16_t last = sound_stream_dsp061.back();
         sound_stream_dsp061.clear();
@@ -248,12 +249,27 @@ static float  g_061_s0 = 0.0f, g_061_s1 = 0.0f;
  * drains.  Never latch the idle rate - that is the trap the old tree hit. */
 static double g_061_stream_ratio = 0.0;
 
-static inline int next_061_sample(double ratio)
+/* A 1024-frame SDL callback takes 23 ms at once. Starting with an almost
+ * empty queue makes scheduling jitter audible as repeated gaps. Prime once,
+ * then consume at the DAC rate. Never strand a short clip in the buffer
+ * when the firmware has already switched back to its idle clock. */
+static double begin_061_block(uint32_t rate)
 {
-    const double stream_min = 12000.0 / (double)BEEPER_AUDIO_HZ;
-    if (ratio >= stream_min) g_061_stream_ratio = ratio;
-    double use = ratio;
-    if (g_061_stream_ratio > use) use = g_061_stream_ratio;   /* play the tail out */
+    if (rate >= 12000 && rate <= 96000) {
+        g_061_stream_ratio = (double)rate / BEEPER_AUDIO_HZ;
+        if (dsp061_buffering && sound_stream_dsp061.size() < rate * 60u / 1000u)
+            return 0.0;
+        dsp061_buffering = false;
+    } else {
+        dsp061_buffering = true;
+        if (sound_stream_dsp061.empty()) g_061_stream_ratio = 0.0;
+    }
+    if (g_061_stream_ratio > 0.0) return g_061_stream_ratio;
+    return rate >= 4000 && rate <= 96000 ? (double)rate / BEEPER_AUDIO_HZ : 0.0;
+}
+
+static inline int next_061_sample(double use)
+{
     if (use <= 0.0) return 0;
     g_061_phase += use;
     while (g_061_phase >= 1.0) {
@@ -265,11 +281,10 @@ static inline int next_061_sample(double ratio)
             dsp061_consumed++;
         } else {
             g_061_s1 = 0.0f;          /* underrun: substitute silence */
+            dsp061_buffering = true;
             dsp061_starves++;
         }
     }
-    /* Once the tail is fully drained, forget the latched rate. */
-    if (sound_stream_dsp061.empty()) g_061_stream_ratio = 0.0;
     return (int)(g_061_s0 + (g_061_s1 - g_061_s0) * (float)g_061_phase);
 }
 
@@ -279,9 +294,7 @@ static inline int next_061_sample(double ratio)
 extern "C" void dsp061_mix_consume(int frames)
 {
     if (!nc3000mode) return;
-    uint32_t r061 = nc3_dsp_sample_rate();
-    double ratio = (r061 >= 4000 && r061 <= 96000)
-                 ? (double)r061 / (double)BEEPER_AUDIO_HZ : 0.0;
+    double ratio = begin_061_block(dsp061_mix_rate.load(std::memory_order_relaxed));
     for (int i = 0; i < frames; i++) (void)next_061_sample(ratio);
 }
 
@@ -298,8 +311,7 @@ static void audio_mix_cb(void* userdata, Uint8* stream, int len_bytes) {
     double g_061_ratio = 0.0;
     if (nc3000mode) {
         uint32_t r061 = dsp061_mix_rate.load(std::memory_order_relaxed);
-        if (r061 >= 4000 && r061 <= 96000)
-            g_061_ratio = (double)r061 / (double)BEEPER_AUDIO_HZ;
+        g_061_ratio = begin_061_block(r061);
     }
     if (nc3000mode && getenv("NC3_SND_DEBUG")) {
         /* Queue health, printed a few times a second.  starv+ > 0 = the 061 is

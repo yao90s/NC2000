@@ -316,10 +316,25 @@ Replay it with `NC3_AUTOKEYS=6000:N,12000:ENTER,13000:F11,14000:DOWN,15000:DOWN,
 For the full test NAND, watch for continuing UART writes and audio at
 31958 Hz after the first second.
 
-The 283D S600 decoder now uses at most level 8 while playing speech.
-The dictionary requests 11, which clips peaks before host resampling.
-The cap affects emulated working RAM only. Compare with the original
-gain using `NC3_SPEECH_HEADROOM=0` and the same input sequence.
+Use `--mix-jitter` in place of `--mix-test` to exercise the SDL block size.
+The virtual device requests 1024 frames, varies the callback time by ±9 ms
+and runs 0.1% fast. The mixer primes about 60 ms of audio. When the queue
+falls below 45 ms the bridge allows up to 1% extra DSP steps without changing
+the output sample rate. The following test should report zero `starv+`
+and continuous consumption from seconds 21 through 48. Idle time before
+the song starts also increments the cumulative starvation counter.
+
+```powershell
+.\nc2000_headless.exe --nc3000 --rom roms/nc3000 --hold 150 --press 6000 5 6 --press 12000 5 1 --press 13000 0 0 --press 14000 3 1 --press 15000 3 1 --press 16000 3 1 --press 17000 3 1 --press 18000 5 1 --press 19000 5 1 --ms 48000 --mix-jitter
+```
+
+The 283D dictionary requests level 11 under normal battery conditions.
+The emulator leaves the firmware gain alone, including its limiter at
+$C769. P_DAC2 and P_DAC1 buffer bits 15..6. The NC3000 speaker follows
+DAC2, latched on Timer A overflow before the FIQ under control word $00A8.
+Timer A advances during UART polling and normal execution. Additional
+host interrupts at the end of a slice would duplicate samples.
+See [test/dac.c](test/dac.c) for quantization and timer checks.
 Replay apple with `NC3_AUTOKEYS=6500:N,12000:ENTER,13500:F5,15000:A,15500:P,16000:P,16500:L,17000:E,18000:ENTER,19000:PAGEUP,21500:PAGEUP`.
 
 The interpreter now batches complete iterations of the 283D A1600, MS01 and S600 wait loop
@@ -349,7 +364,6 @@ compare the full peripheral and CPU state with ordinary interpretation.
 | `--snap-at <ms> <file>` | headless: dump the CPU-visible 64 KB at that ms |
 | `NC3_UART_OWNER=061\|host` | force the UART owner (default auto/session) |
 | `NC3_DSP_NO_CAP` | do not cap the 061 to 3000 insns per slice while idle |
-| `NC3_SPEECH_HEADROOM=0` | keep the firmware speech gain for comparison (283D S600 only) |
 | `NC3_FAST_WAIT=0` | turn off the 283D decoder wait optimization for comparison (default on) |
 | `NC3_RESET_BUSY_MS` | report `$0E` busy for N ms after a 061 reset (default 0) |
 | `NC3_JIT=1` | x86-64 dynarec for the 061 (default off) |

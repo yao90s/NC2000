@@ -54,11 +54,8 @@ typedef struct {
      * firmware's own TimerA programming. */
     uint32_t tick_div;
 
-    /* 1 = the *host* drives the DAC clock (spce_timer_fire_audio) instead of
-     * audio_pace() counting instructions.  Needed by the NC3000 emulator: the
-     * firmware's UART polling hands the 061 far more instructions than its
-     * 4.8:1 crystal ratio, which would otherwise make the audio run fast and
-     * turn speech into noise.  Standalone tools leave this 0. */
+    /* 1 disables the standalone player's extra audio interrupts. The
+     * NC3000 uses the firmware's Timer A overflows from spce_tick(). */
     uint32_t audio_off;
 
     /* Only valid for the immutable 283D ROM identified at link setup. */

@@ -44,6 +44,28 @@ static void audio_push(spce_t *m, uint16_t value)
     m->audio_head = next;
 }
 
+/* SPCE061A Programming Guide v1.2 section 13. Each DAR holds an unsigned
+ * left-aligned 10-bit code. Control bits 8:7 and 6:5 select direct (0),
+ * Timer A (1), Timer B (2), or either (3). The NC3000 firmware sends
+ * mono audio to DAC2. DAC1 is independent and must not add PCM frames. */
+enum { DAC_TIMER_A = 1, DAC_TIMER_B = 2, DAC_DISABLED = 2 };
+
+static void dac_latch(spce_t *m, unsigned timer, unsigned prior)
+{
+    if (m->dac_ctrl & DAC_DISABLED) return;
+    unsigned mode1 = (m->dac_ctrl >> 7) & 3u;
+    unsigned mode2 = (m->dac_ctrl >> 5) & 3u;
+    if ((mode1 & timer) && !(mode1 & prior))
+        m->dac1 = m->dar1;
+    if ((mode2 & timer) && !(mode2 & prior)) {
+        m->dac2 = m->dar2;
+        /* 283D leaves zero in DAR2 at shutdown and enables the DAC well
+         * before priming it again. Keep that stale DC level off the speaker.
+         * A zero actually written during playback is a valid negative peak. */
+        if (m->dar2_valid) audio_push(m, m->dac2);
+    }
+}
+
 /* The sample rate the firmware itself is running at, derived from the TimerA
  * reload value: Fosc/2 / (0x10000 - P_TimerA_Data).  0 when TimerA is off. */
 uint32_t spce_dac_sample_rate(const spce_t *m)
@@ -102,6 +124,8 @@ static uint16_t io_read(void *ctx, uint16_t addr)
     case 0x700A: return m->timer_a_count;
     case 0x700C: return m->timer_b_count;
     case 0x7010: return m->int_ctrl;
+    case 0x7016: return m->dar2;
+    case 0x7017: return m->dar1;
     case 0x7014: return m->adc_value;
     case 0x7015:                             /* P_ADC_Ctrl: b15 = RDY.  The A/D
                                               * model is instantaneous, so the
@@ -184,17 +208,19 @@ static void io_write(void *ctx, uint16_t addr, uint16_t value)
         break;
     case 0x7014: m->adc_value = value; break;
     case 0x7015: m->adc_ctrl = value; break;
-    /*
-     * P_DAC1/P_DAC2。
-     *
-     * ⚠️ 0x0000 是固件的"DAC 关/静音"值，不是"最负的样本"：实测整首歌里它只出现在
-     * 061 刚启动时（3 个）和停止播放的那一刻（1 个），播放过程里从不出现。
-     * 而下面 audio_push() 是把无符号 DAC 值减 0x8000 变成有符号 PCM 的，
-     * 0x0000 会变成 **-32768（满量程）** ⇒ 停止时"啪"一声（用户 2026-09-27 反馈
-     * "退出游戏后有简短噪音"，实测就是这个尖峰）。真机不会响，所以这里按静音处理。
-     */
-    case 0x7016: m->dac2 = value; audio_push(m, value ? value : 0x8000); break;   /* P_DAC2 */
-    case 0x7017: m->dac1 = value; audio_push(m, value ? value : 0x8000); break;   /* P_DAC1 */
+    case 0x7016:
+        m->dar2 = value & 0xffc0u;
+        m->dar2_valid = 1;
+        if (!(m->dac_ctrl & (DAC_DISABLED | 0x0060u))) {
+            m->dac2 = m->dar2;
+            audio_push(m, m->dac2);
+        }
+        break;
+    case 0x7017:
+        m->dar1 = value & 0xffc0u;
+        if (!(m->dac_ctrl & (DAC_DISABLED | 0x0180u)))
+            m->dac1 = m->dar1;
+        break;
     case 0x7021: m->uart_cmd1 = value; break;
     case 0x7022: m->uart_cmd2 = value; break;
     case 0x7023:                              /* P_UART_Data: transmit */
@@ -215,7 +241,12 @@ static void io_write(void *ctx, uint16_t addr, uint16_t value)
         m->uart_baud_hi = value;
         notify_baud(m);
         break;
-    case 0x702A: m->dac_ctrl = value; break;
+    case 0x702A:
+        m->dac_ctrl = value;
+        if (value & DAC_DISABLED) m->dar2_valid = 0;
+        if (!(value & (DAC_DISABLED | 0x0060u))) m->dac2 = m->dar2;
+        if (!(value & (DAC_DISABLED | 0x0180u))) m->dac1 = m->dar1;
+        break;
     case 0x702B: m->adc_mux = value; break;
     case 0x702D: m->int_mask = value; break;
     default: break;
@@ -343,7 +374,9 @@ void spce_tick(spce_t *m, uint32_t cycles)
         timer_clock_update(m, select);
     uint32_t step_b = m->timer_b_step;
 
-    /* Timers count up from the preload and overflow past 0xffff. */
+    /* Both timers can overflow on the same edge. In "either" mode
+     * that is a single latch event, even when both IRQs are enabled. */
+    unsigned timer_a_edge = 0;
     if ((select & 7u) != 6u) {
         uint32_t frac = m->timer_frac + cycles * m->timer_a_step;
         uint32_t ticks = frac >> 16;
@@ -352,6 +385,9 @@ void spce_tick(spce_t *m, uint32_t cycles)
             uint32_t count = m->timer_a_count + ticks;
             if (count > 0xffffu) {
                 m->timer_a_count = (uint16_t)(m->timer_a_data + count);
+                /* The ISR writes the code for the next timer edge. */
+                dac_latch(m, DAC_TIMER_A, 0);
+                timer_a_edge = DAC_TIMER_A;
                 m->int_flags |= INT_FIQ_TMA | INT_IRQ1_TMA;
                 if (m->int_ctrl & INT_FIQ_TMA)
                     unsp_interrupt(&m->cpu, 1);            /* FIQ  */
@@ -375,6 +411,7 @@ void spce_tick(spce_t *m, uint32_t cycles)
             uint32_t count = m->timer_b_count + ticks;
             if (count > 0xffffu) {
                 m->timer_b_count = (uint16_t)(m->timer_b_data + count);
+                dac_latch(m, DAC_TIMER_B, timer_a_edge);
                 m->int_flags |= INT_IRQ2_TMB | INT_FIQ_TMB;
                 if (m->int_ctrl & INT_IRQ2_TMB)
                     unsp_interrupt(&m->cpu, 3 + 2);        /* IRQ2 */
@@ -403,6 +440,7 @@ void spce_timer_fire_audio(spce_t *m)
      * Called once per output sample by the host, this decouples the audio rate
      * from the interpreter's speed (see the header comment). */
     m->timer_a_count = m->timer_a_data;
+    dac_latch(m, DAC_TIMER_A, 0);
     m->int_flags |= INT_FIQ_TMA;
     unsp_interrupt(&m->cpu, 1);
 }

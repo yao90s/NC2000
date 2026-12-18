@@ -5,7 +5,7 @@
  *       --press 6500 5 6 --press 12000 5 1 ... \
  *       [--cmd-at 30000 "call1 04 10"] [--dump-ram 0x3F0 1 out.bin] \
  *       [--dsp-trace] [--dump-061 out.wav] [--dump-lcd f.bmp] \
- *       [--dsp-play 12000 stream.bin]
+ *       [--dsp-play 12000 stream.bin] [--mix-test | --mix-jitter]
  *
  * Runs emulated time in 1 ms slices (no SDL window, no audio device), drives the
  * key matrix directly and can capture the raw SPCE061A DAC stream.
@@ -130,6 +130,7 @@ int main(int argc, char *argv[])
     struct SnapEv { int ms; std::string path; };
     std::vector<SnapEv> snaps;              /* --snap-at <ms> <file>: 64 KB cpu view */
     int mix_test = 0;                       /* --mix-test: virtual 44.1 kHz consumer */
+    bool mix_jitter = false;
     std::vector<char *> args;
     args.push_back(argv[0]);
     for (int i = 1; i < argc; i++) {
@@ -151,6 +152,7 @@ int main(int argc, char *argv[])
         }
         else if (!strcmp(argv[i], "--dsp-trace")) { nc3_dsp_verbose = 1; }
         else if (!strcmp(argv[i], "--mix-test")) { mix_test = 1; }
+        else if (!strcmp(argv[i], "--mix-jitter")) { mix_test = 1; mix_jitter = true; }
         else if (!strcmp(argv[i], "--dump-061") && i + 1 < argc) { dump061 = argv[++i]; }
         else if (!strcmp(argv[i], "--dump-lcd") && i + 1 < argc) { dump_lcd = argv[++i]; }
         else if (!strcmp(argv[i], "--dsp-play") && i + 2 < argc) {
@@ -218,11 +220,21 @@ int main(int argc, char *argv[])
         if (play_at_ms >= 0 && t >= play_at_ms) nc3_dsp_play_tick();
         if (dump061) drain_061_to_wav();
         if (mix_test) {
-            /* Virtual sound card: 44,100 frames per emulated second, i.e. the
-             * same producer/consumer ratio as the GUI's SDL callback. */
-            mix_acc += 44100;
-            int n = mix_acc / 1000; mix_acc %= 1000;
-            dsp061_mix_consume(n);
+            if (mix_jitter) {
+                /* SDL requests whole blocks. Vary the callback phase by
+                 * +/- 9 ms and run the device clock 0.1% fast. */
+                const int block = 1024;
+                const int jitter = (t / 137 % 2 ? 9 : -9) * 44100;
+                mix_acc += 44144;
+                while (mix_acc + jitter >= block * 1000) {
+                    dsp061_mix_consume(block);
+                    mix_acc -= block * 1000;
+                }
+            } else {
+                mix_acc += 44100;
+                int n = mix_acc / 1000; mix_acc %= 1000;
+                dsp061_mix_consume(n);
+            }
             int q = dsp061_queue_len();
             if (q < qmin) qmin = q;
             if (q > qmax) qmax = q;

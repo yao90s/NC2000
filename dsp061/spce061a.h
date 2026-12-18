@@ -42,7 +42,10 @@ typedef struct {
     uint32_t watchdog_reload;
 
     /* --- ADC / DAC ------------------------------------------------------ */
-    uint16_t dac1, dac2, dac_ctrl, adc_ctrl, adc_mux, adc_value;
+    uint16_t dar1, dar2;             /* CPU-visible data buffers, bits 15..6 */
+    uint16_t dac1, dac2;             /* output latches */
+    uint16_t dac_ctrl, adc_ctrl, adc_mux, adc_value;
+    uint8_t  dar2_valid;             /* new speaker data since DAC shutdown */
 
     /* --- UART ----------------------------------------------------------- */
     uint16_t uart_cmd1, uart_cmd2, uart_baud_lo, uart_baud_hi;

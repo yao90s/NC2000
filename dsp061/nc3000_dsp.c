@@ -52,7 +52,7 @@ static void audio_pace(nc3000_link_t *l)
 {
     spce_t *m = l->m;
 
-    /* The host owns the DAC clock (NC3000 emulator: see audio_off in the .h). */
+    /* NC3000 already advances the peripheral timers in step_post(). */
     if (l->audio_off)
         return;
     /* The chip only opens the audio gate (bit12 of [0x0000]) once a stream is

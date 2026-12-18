@@ -62,6 +62,8 @@ int main(int argc, char **argv)
     m.cpu.vec_area[1] = rom[0xfc01 - 0x8200];
     m.timer_a_ctrl = 0x30;
     m.timer_a_data = m.timer_a_count = 0xfe7f;
+    unsp_write(&m.cpu, 0x702a, 0x00a8);
+    unsp_write(&m.cpu, 0x7016, 0x8020);
     m.timer_b_count = 0xfff0;
     m.int_ctrl = 0x2000;
     m.khz_on = 1;
