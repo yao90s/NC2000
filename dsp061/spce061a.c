@@ -31,6 +31,11 @@
 
 static void audio_push(spce_t *m, uint16_t value)
 {
+    int16_t pcm = (int16_t)((int32_t)value - 0x8000);
+    if (m->audio_sink) {
+        m->audio_sink(m->audio_sink_ctx, pcm);
+        return;
+    }
     uint32_t next = m->audio_head + 1;
     if (next - m->audio_tail > SPCE_AUDIO_RING) {
         m->audio_overruns++;
@@ -39,8 +44,7 @@ static void audio_push(spce_t *m, uint16_t value)
     /* The on-chip DAC is unsigned with 0x8000 = mid scale; I2S wants signed PCM
      * centred on zero, so remove the offset (same convention as the host-side
      * A1600/MS01 players). */
-    m->audio[m->audio_head & (SPCE_AUDIO_RING - 1)] =
-        (int16_t)((int32_t)value - 0x8000);
+    m->audio[m->audio_head & (SPCE_AUDIO_RING - 1)] = pcm;
     m->audio_head = next;
 }
 
@@ -209,6 +213,7 @@ static void io_write(void *ctx, uint16_t addr, uint16_t value)
     case 0x7014: m->adc_value = value; break;
     case 0x7015: m->adc_ctrl = value; break;
     case 0x7016:
+        m->dar2_writes++;
         m->dar2 = value & 0xffc0u;
         m->dar2_valid = 1;
         if (!(m->dac_ctrl & (DAC_DISABLED | 0x0060u))) {
@@ -364,7 +369,7 @@ static void timer_clock_update(spce_t *m, uint32_t select)
     m->timer_clock_div = m->cpu_div;
 }
 
-void spce_tick(spce_t *m, uint32_t cycles)
+static inline void tick_cycle(spce_t *m, int external_a)
 {
     const uint32_t select = (m->timer_a_ctrl & 0x3fu) | ((m->timer_b_ctrl & 7u) << 6);
     const uint32_t fosc = m->fosc;
@@ -377,8 +382,8 @@ void spce_tick(spce_t *m, uint32_t cycles)
     /* Both timers can overflow on the same edge. In "either" mode
      * that is a single latch event, even when both IRQs are enabled. */
     unsigned timer_a_edge = 0;
-    if ((select & 7u) != 6u) {
-        uint32_t frac = m->timer_frac + cycles * m->timer_a_step;
+    if (!external_a && (select & 7u) != 6u) {
+        uint32_t frac = m->timer_frac + m->timer_a_step;
         uint32_t ticks = frac >> 16;
         m->timer_frac = frac & 0xffffu;
         if (ticks) {
@@ -404,7 +409,7 @@ void spce_tick(spce_t *m, uint32_t cycles)
     if (source_b != 6u) {
         if (source_b != (select >> 6))
             step_b = src_step(&src_c[source_b], fosc, div ? div : 1);
-        uint32_t frac = m->timer_frac_b + cycles * step_b;
+        uint32_t frac = m->timer_frac_b + step_b;
         uint32_t ticks = frac >> 16;
         m->timer_frac_b = frac & 0xffffu;
         if (ticks) {
@@ -424,7 +429,7 @@ void spce_tick(spce_t *m, uint32_t cycles)
     /* 1 kHz timebase: Fosc/1024 (the SPCE061A's RTC-style tick).  Only the
      * hosts that need it turn it on; see the field comment in spce061a.h. */
     if (m->khz_on) {
-        m->khz_frac += cycles;
+        m->khz_frac++;
         if (m->khz_frac >= 48000u) {
             m->khz_frac -= 48000u;
             m->int_flags |= INT_IRQ4_1KHZ;
@@ -432,6 +437,45 @@ void spce_tick(spce_t *m, uint32_t cycles)
                 unsp_interrupt(&m->cpu, 3 + 4);        /* IRQ4 */
         }
     }
+}
+
+/* The 283D decoder wait shortcut skips hundreds of instructions at once.
+ * Advance an event-free span in constant time, including fractional ticks.
+ * If any edge is due, preserve its exact position relative to the other
+ * timer and the 1 kHz interrupt by using the regular per-cycle path. */
+static int advance_quiet_span(spce_t *m, uint32_t cycles)
+{
+    uint32_t select = (m->timer_a_ctrl & 0x3fu) | ((m->timer_b_ctrl & 7u) << 6);
+    if (m->timer_clock_select != select || m->timer_clock_fosc != m->fosc ||
+        m->timer_clock_div != m->cpu_div)
+        timer_clock_update(m, select);
+    uint64_t a = m->timer_frac + (uint64_t)cycles * m->timer_a_step;
+    uint64_t b = m->timer_frac_b + (uint64_t)cycles * m->timer_b_step;
+    if ((a >> 16) >= 0x10000u - m->timer_a_count ||
+        (b >> 16) >= 0x10000u - m->timer_b_count ||
+        (m->khz_on && cycles >= 48000u - m->khz_frac))
+        return 0;
+    m->timer_a_count += (uint16_t)(a >> 16);
+    m->timer_b_count += (uint16_t)(b >> 16);
+    m->timer_frac = a & 0xffffu;
+    m->timer_frac_b = b & 0xffffu;
+    if (m->khz_on) m->khz_frac += cycles;
+    return 1;
+}
+
+void spce_tick(spce_t *m, uint32_t cycles)
+{
+    if (cycles == 1) {
+        tick_cycle(m, 0);
+        return;
+    }
+    if (cycles && !advance_quiet_span(m, cycles))
+        while (cycles--) tick_cycle(m, 0);
+}
+
+void spce_tick_external_a(spce_t *m, uint32_t cycles)
+{
+    while (cycles--) tick_cycle(m, 1);
 }
 
 void spce_timer_fire_audio(spce_t *m)

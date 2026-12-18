@@ -37,7 +37,6 @@ void n3_init(nc3000_link_t *l, spce_t *m, uint32_t gap)
     if (is_283d(&m->cpu)) l->rom_283d = m->cpu.rom;
     l->fast_wait = !fast || strcmp(fast, "0") != 0;
     l->gap = gap ? gap : 40;
-    l->fire_every = 1538;               /* instructions per output sample */
     m->uart_tx = rx_cb;
     m->uart_tx_ctx = l;
 }
@@ -52,14 +51,6 @@ static void audio_pace(nc3000_link_t *l)
 {
     spce_t *m = l->m;
 
-    /* NC3000 already advances the peripheral timers in step_post(). */
-    if (l->audio_off)
-        return;
-    /* The chip only opens the audio gate (bit12 of [0x0000]) once a stream is
-     * running; until then TimerA must not fire, exactly like the real board
-     * where the decoder has not armed it yet. */
-    if (!(m->cpu.ram[0x0000] & 0x1000u))
-        return;
     if (++l->fire_count < l->fire_every)
         return;
     if (l->no_hold) {                    /* data-driven: fire unconditionally */
@@ -92,9 +83,15 @@ static void step_pre(void *ctx)
 static void step_post(void *ctx)
 {
     nc3000_link_t *l = (nc3000_link_t *)ctx;
-    if (l->tick_div <= 1 || (l->steps % l->tick_div) == 0)
-        spce_tick(l->m, 1);
-    audio_pace(l);
+    int manual = l->fire_every && !l->audio_off && (l->m->cpu.ram[0] & 0x1000u);
+    if (l->tick_div <= 1 || (l->steps % l->tick_div) == 0) {
+        if (manual)
+            spce_tick_external_a(l->m, 1);
+        else
+            spce_tick(l->m, 1);
+    }
+    if (manual) audio_pace(l);
+    else l->fire_count = 0;
     l->steps++;
 }
 
@@ -176,6 +173,13 @@ static void jit_check_report(nc3000_link_t *l, nc3000_link_t *lj, nc3000_link_t 
     abort();
 }
 
+/* Replaying a JIT block must not send the same samples to the host twice. */
+static void discard_pcm(void *ctx, int16_t sample)
+{
+    (void)ctx;
+    (void)sample;
+}
+
 static uint32_t jit_check_run(nc3000_link_t *l, uint32_t steps)
 {
     static spce_t s_m, s_m2;
@@ -195,11 +199,13 @@ static uint32_t jit_check_run(nc3000_link_t *l, uint32_t steps)
         /* 倒回去，用解释器跑同样的条数 */
         memcpy(l->m, &s_m, sizeof s_m);
         memcpy(l, &s_l, sizeof s_l);
+        if (l->m->audio_sink) l->m->audio_sink = discard_pcm;
         for (k = 0; k < n; k++) {
             step_pre(l);
             unsp_step(&l->m->cpu);
             step_post(l);
         }
+        l->m->audio_sink = s_m.audio_sink;
         if (memcmp(l->m, &s_m2, sizeof s_m2) != 0 ||
             memcmp(l, &s_l2, sizeof s_l2) != 0)
             jit_check_report(l, &s_l2, l, &s_m2, l->m, pc, n);
@@ -534,7 +540,7 @@ int n3_tts_record(nc3000_link_t *l, uint8_t r3, uint8_t cnt, uint8_t r4)
 int n3_stream2(nc3000_link_t *l, const uint8_t *blk15)
 {
     int i;
-    if (!n3_ready(l)) return 0;
+    if (!blk15 || !n3_ready(l)) return 0;
     if (!n3_send(l, 0x33)) return 0;
     for (i = 0; i < 15; i++)
         if (!n3_send(l, blk15[i])) return 0;
@@ -546,6 +552,7 @@ int n3_stream2(nc3000_link_t *l, const uint8_t *blk15)
 int n3_stream1(nc3000_link_t *l, uint16_t len, const uint8_t *payload)
 {
     uint16_t i;
+    if (len > 255 || (len && !payload)) return 0;
     if (!n3_ready(l)) return 0;
     if (!n3_send(l, 0x22) || !n3_send(l, (uint8_t)len)) return 0;
     for (i = 0; i < len; i++)

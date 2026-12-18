@@ -45,6 +45,7 @@ typedef struct {
     uint16_t dar1, dar2;             /* CPU-visible data buffers, bits 15..6 */
     uint16_t dac1, dac2;             /* output latches */
     uint16_t dac_ctrl, adc_ctrl, adc_mux, adc_value;
+    uint32_t dar2_writes;           /* firmware activity excludes held samples */
     uint8_t  dar2_valid;             /* new speaker data since DAC shutdown */
 
     /* --- UART ----------------------------------------------------------- */
@@ -59,6 +60,9 @@ typedef struct {
     int16_t  audio[SPCE_AUDIO_RING];
     volatile uint32_t audio_head, audio_tail;   /* head = producer */
     volatile uint32_t audio_overruns;
+    /* Optional replacement for the ring. Signed DAC2 PCM after latching. */
+    void (*audio_sink)(void *ctx, int16_t sample);
+    void *audio_sink_ctx;
 
     /* --- host hooks ----------------------------------------------------- */
     void (*uart_tx)(void *ctx, uint8_t byte);   /* debug console output */
@@ -86,6 +90,8 @@ void spce_init(spce_t *m, const uint16_t *rom, uint16_t rom_base, uint32_t rom_e
 
 /* Advance peripheral time (call after each executed instruction). */
 void spce_tick(spce_t *m, uint32_t cycles);
+/* Advance other clocks while a host supplies Timer A edges explicitly. */
+void spce_tick_external_a(spce_t *m, uint32_t cycles);
 
 /* Audio-clock pacing: raise the TimerA FIQ once (one output sample period).
  * Use this instead of spce_tick() when the host cannot emulate the chip's full

@@ -4,11 +4,12 @@
  *   nc2000_headless --nc3000 --rom <path> --ms 20000 [--hold 120] \
  *       --press 6500 5 6 --press 12000 5 1 ... \
  *       [--cmd-at 30000 "call1 04 10"] [--dump-ram 0x3F0 1 out.bin] \
- *       [--dsp-trace] [--dump-061 out.wav] [--dump-lcd f.bmp] \
+ *       [--dsp-trace] [--dump-061 out.wav | --dump-061-raw codes.wav] [--dump-lcd f.bmp] \
  *       [--dsp-play 12000 stream.bin] [--mix-test | --mix-jitter]
  *
  * Runs emulated time in 1 ms slices (no SDL window, no audio device), drives the
- * key matrix directly and can capture the raw SPCE061A DAC stream.
+ * key matrix directly. --dump-061 preserves playback duration across rate
+ * changes. --dump-061-raw preserves each original SPCE061A DAC code.
  *
  * The options mirror the old standalone tree's headless harness
  * (WQX_NC3K_SYS/src_nc3000/headless/main_headless.cpp) so its regression
@@ -18,7 +19,7 @@
  *     --ms 20000 --hold 120 --press 6500 5 6 --press 12000 5 1 \
  *     --press 13500 5 0 --press 15000 0 5 --press 16500 5 1 \
  *     --press 17000 2 3 --press 18000 2 3 --dump-061 out\x.wav
- *     expect: [061] sent=702 recvd=12, [061-dump] 39997 samples @ 36790 Hz
+ *     use --dump-061-raw for sample-by-sample regression comparisons
  */
 #include <SDL2/SDL.h>
 #include "comm.h"
@@ -27,6 +28,7 @@
 #include "cmd.h"
 #include "sound.h"
 #include "dsp061_bridge.h"
+#include "dac_capture.h"
 #include "mem.h"
 #include "display.h"
 
@@ -57,14 +59,23 @@ static std::vector<PressKey> g_keys;
 /* ---- WAV writer ------------------------------------------------------- */
 static FILE *g_wav = NULL;
 static uint32_t g_wav_samples = 0;
-static uint32_t g_wav_rate = 36790;
+static DacCapture capture;
+static bool wav_error;
 
-/* The 061 changes its DAC rate (8 kHz idle, 36.8 kHz S600 words, 63.8 kHz
- * music).  Label the file with the highest rate seen, like the old harness. */
-static void wav_track_rate(void)
+static void wav_sample(int16_t sample)
 {
-    uint32_t r = nc3_dsp_sample_rate();
-    if (r > g_wav_rate) g_wav_rate = r;
+    if (wav_error) return;
+    if (g_wav_samples >= (UINT32_MAX - 36) / 2 ||
+        fwrite(&sample, sizeof sample, 1, g_wav) != 1) {
+        wav_error = true;
+        return;
+    }
+    ++g_wav_samples;
+}
+
+static void capture_061(int16_t sample, uint32_t rate, int fresh)
+{
+    capture.push(sample, rate, fresh != 0, wav_sample);
 }
 
 static void wav_begin(const char *path)
@@ -76,43 +87,36 @@ static void wav_begin(const char *path)
     uint32_t v = 16; memcpy(hdr + 16, &v, 4);
     uint16_t w = 1;  memcpy(hdr + 20, &w, 2);   /* PCM */
     w = 1;           memcpy(hdr + 22, &w, 2);   /* mono */
-    v = (uint32_t)g_wav_rate; memcpy(hdr + 24, &v, 4);
-    v = (uint32_t)g_wav_rate * 2; memcpy(hdr + 28, &v, 4);
     w = 2;           memcpy(hdr + 32, &w, 2);
     w = 16;          memcpy(hdr + 34, &w, 2);
     memcpy(hdr + 36, "data", 4);
-    fwrite(hdr, 1, 44, g_wav);
-}
-
-static void wav_write(const int16_t *p, int n)
-{
-    if (!g_wav) return;
-    fwrite(p, sizeof(int16_t), (size_t)n, g_wav);
-    g_wav_samples += (uint32_t)n;
+    if (fwrite(hdr, 1, 44, g_wav) != 44) wav_error = true;
+    nc3_dsp_set_capture(capture_061);
 }
 
 static void wav_end(void)
 {
     if (!g_wav) return;
-    uint32_t v = g_wav_rate;             fseek(g_wav, 24, SEEK_SET); fwrite(&v, 4, 1, g_wav);
-    v = g_wav_rate * 2;                  fseek(g_wav, 28, SEEK_SET); fwrite(&v, 4, 1, g_wav);
+    nc3_dsp_set_capture(nullptr);
+    const uint32_t wav_rate = capture.rate ? capture.rate : 31958;
+    uint32_t v = wav_rate;             fseek(g_wav, 24, SEEK_SET); fwrite(&v, 4, 1, g_wav);
+    v = wav_rate * 2;                  fseek(g_wav, 28, SEEK_SET); fwrite(&v, 4, 1, g_wav);
     v = 36 + g_wav_samples * 2;          fseek(g_wav, 4, SEEK_SET);  fwrite(&v, 4, 1, g_wav);
     v = g_wav_samples * 2;               fseek(g_wav, 40, SEEK_SET); fwrite(&v, 4, 1, g_wav);
-    fclose(g_wav);
+    if (ferror(g_wav)) wav_error = true;
+    if (fclose(g_wav)) wav_error = true;
     g_wav = NULL;
-    printf("[dump-061] wrote %u samples @ %u Hz\n", g_wav_samples, g_wav_rate);
+    if (wav_error) { fprintf(stderr, "cannot finish 061 WAV\n"); return; }
+    printf("[dump-061] wrote %u samples @ %u Hz\n", g_wav_samples, wav_rate);
 }
 
-static void drain_061_to_wav(void)
+static bool bounded_number(const char *arg, unsigned limit, uint32_t &value)
 {
-    int16_t buf[256];
-    wav_track_rate();
-    for (;;) {
-        int got = nc3_dsp_audio(buf, 256);
-        if (got <= 0) break;
-        wav_write(buf, got);
-        if (got < 256) break;
-    }
+    char *end;
+    long n = strtol(arg, &end, 0);
+    if (arg == end || *end || n < 0 || (unsigned long)n > limit) return false;
+    value = (uint32_t)n;
+    return true;
 }
 
 int main(int argc, char *argv[])
@@ -137,23 +141,33 @@ int main(int argc, char *argv[])
         if (!strcmp(argv[i], "--ms") && i + 1 < argc) { total_ms = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--hold") && i + 1 < argc) { key_hold = atoi(argv[++i]); }
         else if (!strcmp(argv[i], "--press") && i + 3 < argc) {
-            PressKey k; k.ms = atoi(argv[i + 1]); k.y = atoi(argv[i + 2]);
-            k.x = atoi(argv[i + 3]);
-            g_keys.push_back(k); i += 3;
+            uint32_t y, x;
+            if (!bounded_number(argv[i + 2], 7, y) || !bounded_number(argv[i + 3], 7, x)) {
+                fprintf(stderr, "--press row and column must be 0..7\n");
+                return 2;
+            }
+            g_keys.push_back({atoi(argv[i + 1]), (int)y, (int)x}); i += 3;
         }
         else if (!strcmp(argv[i], "--cmd-at") && i + 2 < argc) {
             CmdEv e; e.ms = atoi(argv[i + 1]); e.cmd = argv[i + 2];
             cmd_events.push_back(e); i += 2;
         }
         else if (!strcmp(argv[i], "--dump-ram") && i + 3 < argc) {
-            dump_ram_start = strtoul(argv[++i], nullptr, 0);
-            dump_ram_len   = strtoul(argv[++i], nullptr, 0);
-            dump_ram_path  = argv[++i];
+            if (!bounded_number(argv[i + 1], 0xffff, dump_ram_start) ||
+                !bounded_number(argv[i + 2], 0x10000 - dump_ram_start, dump_ram_len)) {
+                fprintf(stderr, "--dump-ram range must fit in the 64 KiB address space\n");
+                return 2;
+            }
+            dump_ram_path = argv[i + 3];
+            i += 3;
         }
         else if (!strcmp(argv[i], "--dsp-trace")) { nc3_dsp_verbose = 1; }
         else if (!strcmp(argv[i], "--mix-test")) { mix_test = 1; }
         else if (!strcmp(argv[i], "--mix-jitter")) { mix_test = 1; mix_jitter = true; }
-        else if (!strcmp(argv[i], "--dump-061") && i + 1 < argc) { dump061 = argv[++i]; }
+        else if ((!strcmp(argv[i], "--dump-061") || !strcmp(argv[i], "--dump-061-raw")) && i + 1 < argc) {
+            capture.raw = !strcmp(argv[i], "--dump-061-raw");
+            dump061 = argv[++i];
+        }
         else if (!strcmp(argv[i], "--dump-lcd") && i + 1 < argc) { dump_lcd = argv[++i]; }
         else if (!strcmp(argv[i], "--dsp-play") && i + 2 < argc) {
             play_at_ms = atoi(argv[i + 1]);
@@ -176,15 +190,27 @@ int main(int argc, char *argv[])
         fseek(f, 0, SEEK_END);
         long sz = ftell(f);
         fseek(f, 0, SEEK_SET);
-        play_data.resize((size_t)(sz > 0 ? sz : 0));
-        if (sz > 0) { size_t rd = fread(&play_data[0], 1, (size_t)sz, f); (void)rd; }
+        if (sz < 18 || sz % 18 || (uint64_t)sz > UINT32_MAX) {
+            fclose(f);
+            fprintf(stderr, "--dsp-play requires complete 18-byte frames\n");
+            return 2;
+        }
+        play_data.resize((size_t)sz);
+        if (fread(play_data.data(), 1, play_data.size(), f) != play_data.size()) {
+            fclose(f);
+            fprintf(stderr, "short read from %s\n", play_file.c_str());
+            return 2;
+        }
         fclose(f);
         printf("dsp-play: %ld bytes (%ld frames) loaded\n", sz, sz / 18);
     }
 
-    /* The raw tap owns the 061 ring in this run; the host-side mixer queue is
-     * bypassed so it cannot introduce back-pressure into the measurements. */
-    if (dump061) { dsp061_drain_disabled = 1; wav_begin(dump061); }
+    /* Capture directly at the DAC latch so the rate belongs to this sample. */
+    if (dump061) {
+        dsp061_drain_disabled = 1;
+        wav_begin(dump061);
+        if (!g_wav) return 2;
+    }
     else if (mix_test) dsp061_drain_disabled = 0;   /* virtual sound card below */
     else dsp061_drain_disabled = 1;   /* headless has no audio device at all */
 
@@ -193,7 +219,7 @@ int main(int argc, char *argv[])
         for (size_t i = 0; i < g_keys.size(); i++) {
             PressKey &k = g_keys[i];
             if (t == k.ms) SetKeyWayback(k.y, k.x, true);
-            if (t == k.ms + key_hold) SetKeyWayback(k.y, k.x, false);
+            if (t == (int64_t)k.ms + key_hold) SetKeyWayback(k.y, k.x, false);
         }
         RunTimeSlice(1);
         for (size_t ci = 0; ci < cmd_events.size(); ci++) {
@@ -204,9 +230,11 @@ int main(int argc, char *argv[])
                 fflush(stdout);
             }
         }
-        if (play_at_ms >= 0 && t == play_at_ms)
-            nc3_dsp_play_begin(play_data.empty() ? nullptr : &play_data[0],
-                               (uint32_t)play_data.size());
+        if (t == play_at_ms && !nc3_dsp_play_begin(play_data.data(), (uint32_t)play_data.size())) {
+            fprintf(stderr, "could not start DSP playback\n");
+            wav_end();
+            return 2;
+        }
         for (size_t si = 0; si < snaps.size(); si++) {
             if (t == snaps[si].ms) {
                 FILE *f = fopen(snaps[si].path.c_str(), "wb");
@@ -218,7 +246,6 @@ int main(int argc, char *argv[])
             }
         }
         if (play_at_ms >= 0 && t >= play_at_ms) nc3_dsp_play_tick();
-        if (dump061) drain_061_to_wav();
         if (mix_test) {
             if (mix_jitter) {
                 /* SDL requests whole blocks. Vary the callback phase by
@@ -279,5 +306,5 @@ int main(int argc, char *argv[])
             if (f) { fwrite(buf, 1, get_lcd_segment_size() * (SCREEN_HEIGHT / 8), f); fclose(f); printf("[dump-lcd] wrote %s\n", dump_lcd); }
         }
     }
-    return 0;
+    return wav_error ? 2 : 0;
 }

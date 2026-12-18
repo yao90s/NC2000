@@ -4,6 +4,12 @@
 
 static spce_t m;
 
+static void capture(void *ctx, int16_t pcm)
+{
+    assert(pcm == -64);
+    ++*(unsigned *)ctx;
+}
+
 static void sample(int expected)
 {
     int16_t pcm;
@@ -70,5 +76,22 @@ int main(void)
     unsp_write(cpu, 0x702a, 0xa8);
     spce_timer_fire_audio(&m);
     sample(-64);
+    unsigned calls = 0;
+    m.audio_sink = capture;
+    m.audio_sink_ctx = &calls;
+    spce_tick_external_a(&m, 16);
+    assert(calls == 0);
+    spce_timer_fire_audio(&m);
+    spce_tick(&m, 16);
+    assert(calls == 3 && !spce_audio_avail(&m));
+    /* Timer A every eight cycles, B every four. The edges coincide
+     * twice, but there are four separate latch events in this batch. */
+    unsp_write(cpu, 0x702a, 0x60);
+    unsp_write(cpu, 0x700a, 0xfffc);
+    unsp_write(cpu, 0x700c, 0xfffe);
+    spce_tick(&m, 16);
+    assert(calls == 7);
+    spce_tick_external_a(&m, 16);
+    assert(calls == 11);
     return 0;
 }

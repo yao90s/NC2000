@@ -243,6 +243,23 @@ static int load_fw_image(void)
     return 1;
 }
 
+static nc3_dsp_capture_fn capture_pcm;
+static uint32_t captured_writes, captured_samples;
+
+static void capture_dac(void *, int16_t sample)
+{
+    bool fresh = g_dsp.dar2_writes != captured_writes;
+    captured_writes = g_dsp.dar2_writes;
+    ++captured_samples;
+    capture_pcm(sample, nc3_dsp_sample_rate(), fresh);
+}
+
+void nc3_dsp_set_capture(nc3_dsp_capture_fn capture)
+{
+    capture_pcm = capture;
+    g_dsp.audio_sink = capture ? capture_dac : nullptr;
+}
+
 int nc3_dsp_boot(void)
 {
     int i;
@@ -256,6 +273,8 @@ int nc3_dsp_boot(void)
     n3_set_jit(&k_n3_jit_ops);    /* tell nc3000_dsp.c an accelerator exists (used only with NC3_JIT=1) */
 
     spce_init(&g_dsp, g_fw_img, N3_FW_BASE, N3_FW_END);
+    captured_writes = captured_samples = 0;
+    nc3_dsp_set_capture(capture_pcm);
     n3_jit_reset();               /* new ROM image: drop blocks translated from the old one */
     /* the dump has no vector table at 0xFFF4..0xFFFF; rebuild it from 0xFC00 */
     for (i = 0; i < 11; i++) g_dsp.cpu.vec_area[i] = g_fw_img[N3_VEC_TABLE + i - N3_FW_BASE];
@@ -473,10 +492,11 @@ void nc3_dsp_run(int steps)
                    g_dsp.dac1, g_dsp.dac2);
             printf("[061]     host queue = %d samples (~%.0f ms)\n",
                    dsp061_queue_len(), dsp061_queue_len() * 1000.0 / (double)(r ? r : 32000));
+            uint32_t pushed = capture_pcm ? captured_samples : g_dsp.audio_head;
             printf("[061]     dac pushes total = %u (%.1f samples/s over this 0.5s)\n",
-                   (unsigned)g_dsp.audio_head,
-                   ((double)g_dsp.audio_head - (double)dsp_push_last) * 2.0);
-            dsp_push_last = g_dsp.audio_head;
+                   (unsigned)pushed,
+                   ((double)pushed - (double)dsp_push_last) * 2.0);
+            dsp_push_last = pushed;
             printf("[061]     dac_ctrl(P_DAC_Ctrl $702A) = %04X\n", g_dsp.dac_ctrl);
             fflush(stdout);
         }
@@ -505,7 +525,7 @@ static int      g_play_on;
 int nc3_dsp_play_begin(const uint8_t *data, uint32_t len)
 {
     uint32_t n;
-    if (!g_up || !data || len < 18) return 0;
+    if (!g_up || !data || len < 18 || len % 18) return 0;
     n = len / 18;
     g_play = data; g_play_len = n * 18; g_play_pos = 0; g_play_acc = 0;
 
@@ -515,10 +535,9 @@ int nc3_dsp_play_begin(const uint8_t *data, uint32_t len)
     n3_run_steps(&g_link, 4000);
     n3_start(&g_link, 0x21);                 /* 0x99 0x21 = S600 decoder */
     n3_run_steps(&g_link, 4000);
-    n3_tts_header(&g_link, 1);
-    while (n3_busy(&g_link)) n3_run_steps(&g_link, 64);
-    n3_tts_record(&g_link, 0, (uint8_t)(n > 255 ? 255 : n), 0);
-    while (n3_busy(&g_link)) n3_run_steps(&g_link, 64);
+    if (!n3_tts_header(&g_link, 1) ||
+        !n3_tts_record(&g_link, 0, (uint8_t)(n > 255 ? 255 : n), 0) ||
+        !n3_ready(&g_link)) return 0;
 
     g_play_on = 1;
     printf("[061] playing %u frames (%u ms of audio)\n", n, n * 24);
@@ -559,10 +578,10 @@ void nc3_dsp_play_tick(void)
             if (n3_busy(&g_link)) break;
         }
         if (left >= 15) {
-            n3_stream2(&g_link, g_play + g_play_pos);
+            if (!n3_stream2(&g_link, g_play + g_play_pos)) break;
             g_play_pos += 15;
         } else {
-            n3_stream1(&g_link, (uint16_t)left, g_play + g_play_pos);
+            if (!n3_stream1(&g_link, (uint16_t)left, g_play + g_play_pos)) break;
             g_play_pos += left;
         }
     }

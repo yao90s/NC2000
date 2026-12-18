@@ -56,6 +56,11 @@ uint32_t nc3_dsp_sample_rate(void);
  * written (the rest of out[] is zeroed). */
 int nc3_dsp_audio(int16_t *out, int n);
 
+/* Headless capture replaces the ring and follows the firmware through resets.
+ * fresh distinguishes a newly latched write from a held code. */
+typedef void (*nc3_dsp_capture_fn)(int16_t sample, uint32_t rate, int fresh);
+void nc3_dsp_set_capture(nc3_dsp_capture_fn capture);
+
 /* Human-readable link/dac/perf summary ("[061] sent=%u recvd=%u ..."). */
 void nc3_dsp_stats(void);
 

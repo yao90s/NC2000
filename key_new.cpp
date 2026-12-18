@@ -430,6 +430,7 @@ pair<int,int> map_key_wayback(int32_t sym){
 }
 
 void SetKeyWayback(int code_y,int code_x, bool down_or_up){
+  if (code_y < 0 || code_y >= 8 || code_x < 0 || code_x >= 8) return;
   if(pc1000mode){
     //todo: hotkey wake up
   }
@@ -446,9 +447,7 @@ void SetKeyWayback(int code_y,int code_x, bool down_or_up){
       }
   }
 
-    if (code_y < 8 && code_x < 8) {
-        keypadmatrix[code_y][code_x] = down_or_up;
-    }
+  keypadmatrix[code_y][code_x] = down_or_up;
 
 }
 void handle_key_wayback(signed int sym, bool key_down){

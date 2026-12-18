@@ -43,7 +43,7 @@ typedef struct {
     uint32_t gap;               /* emulated instructions between bytes */
     uint32_t steps;             /* total emulated instructions run */
 
-    /* audio pacing (same policy as the proven streaming host) */
+    /* 0 uses firmware Timer A. Positive fire_every replaces it during playback. */
     uint32_t fire_every, fire_count, fires_held;
     /* 1 = never hold the audio FIQ when the decode buffer looks drained.
      * The hold was tuned for A1600; for S200 the refill itself is driven by
